@@ -1,0 +1,3672 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Dragonsong's Reprise (Ultimate) · UltiStrats / NAUR personal DPS guide.
+// Splatoon integration based on this repository's UWU, FRU and DMU guides.
+// Read-only: no movement, targeting, ability use or placement of marks.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Objects.SubKinds;
+using Dalamud.Game.ClientState.Objects.Types;
+using ECommons;
+using ECommons.Configuration;
+using ECommons.CSExtensions;
+using ECommons.DalamudServices;
+using ECommons.GameFunctions;
+using ECommons.GameFunctions.VirtualTableClassifier;
+using ECommons.GameHelpers;
+using ECommons.Hooks;
+using ECommons.Hooks.ActionEffectTypes;
+using ECommons.ImGuiMethods;
+using ECommons.Logging;
+using ECommons.PartyFunctions;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using Splatoon;
+using Splatoon.Serializables;
+using Splatoon.SplatoonScripting;
+using Splatoon.SplatoonScripting.Priority;
+using Splatoon.Utility;
+using Battle = FFXIVClientStructs.FFXIV.Client.Game.Character.BattleChara;
+
+namespace DSR.Personal;
+
+public sealed class DSR_Personal : SplatoonScript
+{
+    const uint Raid=968,Inn=179;
+    public override HashSet<uint> ValidTerritories => [Raid,Inn];
+    public override Metadata Metadata => new(2,"Personal guides | DSR | UltiStrats + NAUR");
+    public enum Dps { M1,M2,R1,R2 }
+    public enum LiveDps { Auto,M1,M2,R1,R2 }
+    public sealed class Config
+    {
+        public LiveDps LiveSlot=LiveDps.Auto;
+        public Dps Slot=Dps.R2;
+        public Dps Caster=Dps.R2,BreathAnchor=Dps.M1,VowMelee=Dps.M1,VowCaster=Dps.R2;
+        internal bool ValidVowMelee => VowMelee is Dps.M1 or Dps.M2;
+        public bool FixedConga;
+        public bool Distances=true,Countdowns=true,Previews=true,Mitigation=true,LogChanges=true;
+    }
+    Config C => Controller.GetConfig<Config>();
+    public override void OnSettingsDraw()
+    {
+        var c=C;
+        ImGui.TextUnformatted("DSR · UltiStrats / NAUR · M1 + R1 group 1, M2 + R2 group 2");
+        if (Svc.ClientState.TerritoryType==Inn) {
+            var old=c.Slot;
+            ImGuiEx.EnumCombo("AnoMech DPS slot",ref c.Slot);
+            if (old!=c.Slot) OnReset();
+            ImGui.TextUnformatted("Match your drill position and use the standard solo bots.");
+        } else {
+            ImGuiEx.EnumCombo("DPS position",ref c.LiveSlot);
+            ImGui.TextUnformatted("Auto · set your position in /splatoon p and Apply before pulling.");
+            if (locked) ImGui.TextUnformatted($"Locked for this pull: {f.Slot}");
+            else if (BasePlayer is { } me && Svc.Party.Length==8) {
+                Span<uint> seats=stackalloc uint[8];
+                priority.Resolve(seats,Controller.GetPartyMembers());
+                var current=Position(c.LiveSlot,seats,me.EntityId);
+                ImGui.TextUnformatted(current.HasValue?$"Current: {current}":"Check your DPS row in /splatoon p.");
+                if (!CompleteRoster(seats) || current is Dps role && seats[4+(int)role]!=me.EntityId)
+                    ImGui.TextUnformatted("Check all 8 rows for ranked mechanics.");
+            }
+        }
+        ImGui.Checkbox("P5 fixed conga: H1 R1 M1 T1 T2 M2 R2 H2 (off = actual line)",ref c.FixedConga);
+        ImGuiEx.EnumCombo("P5 meteor caster",ref c.Caster);
+        ImGuiEx.EnumCombo("P6 Wyrmsbreath 1 anchor",ref c.BreathAnchor);
+        if (c.BreathAnchor is not (Dps.M1 or Dps.M2)) ImGui.TextUnformatted("Choose M1 or M2 for the anchor.");
+        ImGuiEx.EnumCombo("P6 Mortal Vow after tanks",ref c.VowMelee);
+        if (!c.ValidVowMelee) ImGui.TextUnformatted("Choose M1 or M2 to take Mortal Vow after the tanks.");
+        ImGuiEx.EnumCombo("P6 Mortal Vow last",ref c.VowCaster);
+        if (c.VowMelee==c.VowCaster) ImGui.TextUnformatted("Choose different players for the two passes.");
+        ImGui.Checkbox("NAUR personal mitigation (live)",ref c.Mitigation);
+        ImGui.Checkbox("Next spot (pink ring)",ref c.Previews);
+        ImGui.Checkbox("Walking distance",ref c.Distances);
+        ImGui.Checkbox("Countdowns",ref c.Countdowns);
+        ImGui.Checkbox("Log instruction changes locally",ref c.LogChanges);
+    }
+
+    internal enum Phase { None,Vault,Thordan,Nidhogg,Eyes,Rewind,Dark,Dragons,King }
+    internal enum Kind { Cast,Hit,Icon,Link,Unlink,Gain,Lose,Timeline,Map,Object }
+    internal readonly record struct Signal(long T,Kind Kind,uint Id,uint Source=0,uint Target=0,
+        Vector2? Pos=null,float? Rotation=null,uint Base=0,int Param=0,float Remaining=0,uint[]? Targets=null)
+    {
+        internal bool Has(uint who) => who!=0 && (Target==who || Targets!=null && Array.IndexOf(Targets,who)>=0);
+    }
+    internal sealed record Cue(string Text,Vector2? To=null,Vector2? Later=null,string After="",long Due=0,
+        float Arrival=.65f,bool MarkerOnly=false)
+    {
+        // A safe area or a real collision can override the usual distance test.
+        internal bool? Reached { get; init; }
+    }
+    internal readonly record struct Actor(uint Id,uint Base,Vector2 Pos,float Rotation=0,bool Dead=false,
+        bool Targetable=true,uint Target=0,float Radius=0);
+    internal interface IMechanic
+    {
+        void Event(in Signal e,Frame f);
+        Cue? Read(Frame f);
+    }
+    internal static readonly Vector2 Centre=new(100,100);
+    internal static bool Inside(Vector2 p,float radius=19.6f) => Vector2.DistanceSquared(p,Centre)<=radius*radius;
+    static Vector2 Xz(Vector3 p) => new(p.X,p.Z);
+    internal static Vector2 Forward(float radians) => new(MathF.Sin(radians),MathF.Cos(radians));
+    internal static Vector2 Rotate(Vector2 v,float radians)
+    {
+        var (s,c)=MathF.SinCos(radians);
+        return new(v.X*c-v.Y*s,v.X*s+v.Y*c);
+    }
+    internal static Vector2 Clock(int octant,float radius) => Centre+Rotate(new(0,-radius),(octant&7)*(MathF.PI/4));
+    internal static int Oct(Vector2 p) => (int)MathF.Round(MathF.Atan2(p.X-100,100-p.Y)*4/MathF.PI)&7;
+    internal static float Segment(Vector2 point,Vector2 start,Vector2 end)
+    {
+        Vector2 d=end-start;
+        float n=d.LengthSquared();
+        return Vector2.Distance(point,n==0 ? start : start+d*Math.Clamp(Vector2.Dot(point-start,d)/n,0,1));
+    }
+    internal sealed class Frame
+    {
+        internal long T;
+        internal uint Me,Job;
+        internal Dps Slot;
+        internal Phase Phase;
+        internal Vector2 Here;
+        internal bool Practice,JoinedLate;
+        internal bool? Scholar;
+        internal Config C=new();
+        internal readonly uint[] Seats=new uint[8];
+        internal readonly List<Actor> Actors=new(48);
+        internal readonly Dictionary<uint,Vector2> Players=new(8);
+        internal readonly HashSet<(uint,uint)> Statuses=new();
+        internal readonly Dictionary<uint,int> Marks=new(8);
+        internal int Mark(uint who) => Marks.GetValueOrDefault(who);
+        internal bool Complete => Seats[Index]==Me && CompleteRoster(Seats);
+        internal int Index => 4+(int)Slot;
+        internal bool First => Slot is Dps.M1 or Dps.R1;
+        internal bool Melee => Slot is Dps.M1 or Dps.M2;
+        internal bool Has(uint actor,uint id) => Statuses.Contains((actor,id));
+        internal int Seat(uint id)
+        {
+            if (id==0) return -1;
+            if (Me==id) return Index;
+            int i=Array.IndexOf(Seats,id);
+            return i!=Index && i==Array.LastIndexOf(Seats,id)?i:-1;
+        }
+        internal Vector2? At(uint id)
+        {
+            if (id==Me) return Here;
+            if (Players.TryGetValue(id,out var point)) return point;
+            foreach (var a in Actors) if (a.Id==id) return a.Pos;
+            return null;
+        }
+        internal Actor? Npc(uint baseId)
+        {
+            Actor? found=null;
+            foreach (var a in Actors) if (!a.Dead && a.Base==baseId) {
+                if (a.Targetable) return a;
+                found=a;
+            }
+            return found;
+        }
+    }
+
+    // Splatoon discovers this field directly. The editor and live assignments
+    // must use the same eight roles, including when a caster plays melee.
+    sealed class PartyPriority : PriorityData
+    {
+        readonly PriorityList order=new() { IsRole=true,List=[
+            new(){Role=RolePosition.T1},new(){Role=RolePosition.T2},new(){Role=RolePosition.H1},new(){Role=RolePosition.H2},
+            new(){Role=RolePosition.M1},new(){Role=RolePosition.M2},new(){Role=RolePosition.R1},new(){Role=RolePosition.R2}] };
+        internal PartyPriority() => PriorityLists.Add(order);
+        public override int GetNumPlayers() => order.List.Count;
+        internal void Resolve(Span<uint> seats,IEnumerable<IPlayerCharacter> party)
+        {
+            Span<uint> ids=stackalloc uint[8];
+            for (int i=0;i<8;i++) {
+                var row=order.List[i];
+                ids[i]=row.ResolveByRole(row.Role)?.IGameObject?.EntityId??0;
+            }
+            seats.Clear();
+            foreach (var pc in party) for (int i=0;i<8;i++)
+                if (ids[i]==pc.EntityId && pc.GetRole()==(i<2?CombatRole.Tank:i<4?CombatRole.Healer:CombatRole.DPS)) seats[i]=ids[i];
+        }
+    }
+    readonly PartyPriority priority=new();
+    static bool CompleteRoster(ReadOnlySpan<uint> ids)
+    {
+        for (int i=0;i<ids.Length;i++) if (ids[i]==0 || ids[..i].Contains(ids[i])) return false;
+        return true;
+    }
+    static Dps? Position(LiveDps choice,ReadOnlySpan<uint> seats,uint me)
+    {
+        if (choice!=LiveDps.Auto) return choice is >=LiveDps.M1 and <=LiveDps.R2 ? (Dps)((int)choice-1) : null;
+        int i=seats.IndexOf(me);
+        return me!=0 && i>=4 && seats.LastIndexOf(me)==i?(Dps)(i-4):null;
+    }
+    static readonly uint[] BotJobs=[21,19,24,28,22,20,23,25];
+    bool PracticeParty()
+    {
+        if (Svc.Party.Length!=8 || Svc.Party[0]?.EntityId!=f.Me || (uint)f.C.Slot>=4) return false;
+        f.Slot=f.C.Slot;
+        for (int i=0,j=1;i<8;i++) {
+            if (i==f.Index) { f.Seats[i]=f.Me; continue; }
+            var bot=Svc.Party[j++];
+            if (bot==null || bot.ClassJob.RowId!=BotJobs[i]) return false;
+            f.Seats[i]=bot.EntityId;
+        }
+        return f.Complete;
+    }
+    readonly Frame f=new();
+    IMechanic? mechanic;
+    Mitigation mitigation=new();
+    uint zone;
+    bool locked,rosterLocked,betweenPulls,replay;
+    long last=-1,wall,seatsAt,snapshotAt;
+    float speed;
+    public override void OnReset()
+    {
+        zone=Svc.ClientState.TerritoryType;
+        last=-1; seatsAt=snapshotAt=0;
+        f.Me=0; f.Phase=Phase.None; f.Scholar=null;
+        Array.Clear(f.Seats); f.Actors.Clear(); f.Players.Clear(); f.Statuses.Clear(); f.Marks.Clear();
+        locked=rosterLocked=betweenPulls=replay=readingMarks=false;
+        mechanic=null; mitigation=new(); banner=null;
+        casts.Clear(); icons.Clear(); markerOffset=null; firstIcon=0;
+        ClearDisplay();
+    }
+    public override void OnEnable() => Svc.PluginInterface.UiBuilder.Draw+=DrawReminder;
+    public override void OnDisable()
+    {
+        Svc.PluginInterface.UiBuilder.Draw-=DrawReminder;
+        OnReset();
+    }
+    public override void OnCombatStart()
+    {
+        if (betweenPulls || zone!=Svc.ClientState.TerritoryType) OnReset();
+        seatsAt=0;
+        if (zone==Raid) Ready(true);
+    }
+    public override void OnCombatEnd() { OnReset(); betweenPulls=true; }
+    public override void OnDirectorUpdate(DirectorUpdateCategory category)
+    {
+        if (category==DirectorUpdateCategory.Wipe) OnCombatEnd();
+        else if (category is DirectorUpdateCategory.Commence or DirectorUpdateCategory.Recommence) OnReset();
+    }
+    public override void OnMessage(string message)
+    {
+        // Simulator lifecycle messages have no encounter action ID. Never
+        // use chat (or localized ability names) to resolve a mechanic.
+        if (Svc.ClientState.TerritoryType!=Inn) return;
+        if (message.StartsWith("[AnoMech] Starting:",StringComparison.Ordinal)) OnReset();
+        else if (message.StartsWith("[AnoMech] Run failed:",StringComparison.Ordinal)) OnCombatEnd();
+    }
+    unsafe bool ClockReady()
+    {
+        long stamp=Environment.TickCount64,t=stamp;
+        float rate=1;
+        bool playing=Svc.Condition[ConditionFlag.DutyRecorderPlayback];
+        if (playing) {
+            var r=ContentsReplayManager.Instance();
+            if (r==null || (r->PlaybackControls & ContentsReplayPlaybackControl.InPlayback)==0 ||
+                !float.IsFinite(r->PositionMs) || r->PositionMs<0 || !float.IsFinite(r->PlaybackSpeed) || r->PlaybackSpeed<0) return false;
+            // This client exposes PositionMs in seconds. Pausing a replay
+            // must also pause its cues, and a seek cannot reuse old marks.
+            t=(long)Math.Round(1000d*r->PositionMs); rate=r->PlaybackSpeed;
+        }
+        if (last>=0 && (playing!=replay || t<last || playing && t-last>(stamp-wall)*(double)Math.Max(rate,speed)+700)) OnReset();
+        replay=playing; speed=rate; wall=stamp; last=f.T=t;
+        return true;
+    }
+    bool Ready(bool engage=false)
+    {
+        if (zone!=Svc.ClientState.TerritoryType) OnReset();
+        if (zone is not (Raid or Inn) || BasePlayer is not { } me || me.GetRole()!=CombatRole.DPS) return false;
+        if (f.Me!=0 && f.Me!=me.EntityId) OnReset();
+        if (!ClockReady() || betweenPulls) return false;
+        f.C=C; f.Me=me.EntityId; f.Here=Xz(me.Position); f.Job=me.ClassJob.RowId;
+        f.Practice=zone==Inn;
+        if (f.Practice) {
+            if (!PracticeParty()) { if (locked) OnReset(); return false; }
+            locked=true;
+        } else {
+            if (!locked && !engage && !replay && !Svc.Condition[ConditionFlag.InCombat]) return false;
+            if (!rosterLocked && f.T>=seatsAt) {
+                priority.Resolve(f.Seats,Controller.GetPartyMembers());
+                seatsAt=f.T+250;
+                if (!locked && Position(f.C.LiveSlot,f.Seats,f.Me) is Dps slot) { f.Slot=slot; locked=true; }
+                // A manual choice is authoritative for personal mechanics.
+                // Don't invent the displaced player's rank in a partial list.
+                if (locked && f.Seats[f.Index]!=f.Me) {
+                    for (int i=4;i<8;i++) if (f.Seats[i]==f.Me) f.Seats[i]=0;
+                    f.Seats[f.Index]=f.Me;
+                }
+                rosterLocked=locked && f.Complete;
+            }
+            if (!locked) return false;
+        }
+        if (f.T>=snapshotAt) Snapshot(me);
+        return true;
+    }
+
+    // Anchors double as entry points for the checkpoint, a fresh drill or a
+    // recorder seek. Shared attacks (Faith, Heavensflame, Quaga, quakes)
+    // belong to the current boss; they do not rewind the encounter.
+    static Phase Enter(in Signal e,Phase current)
+    {
+        if (e.Kind is Kind.Cast or Kind.Hit) return e.Id switch {
+            25313 or 25314 or 25316 or 25366 or 25369 or 25370 => current==Phase.Vault?Phase.Vault:Phase.Rewind,
+            26971 or 25367 => Phase.Rewind,
+            25300 or 25301 or 25302 or 25303 or 25307 or 25309 or 25321 or 25365 or 25294 or 25296 => Phase.Vault,
+            25544 or 25555 or 25556 or 25550 or 25563 or 25565 or 25566 or 25567 or 25569 or 25570 or 25571 or
+                25574 or 25576 or 28590 or 29563 or 29564 or 28650 or 28651 or 25534 or 25536 or 25537 => Phase.Thordan,
+            >=26376 and <=26396 or 29750 => Phase.Nidhogg,
+            29050 or 26810 when current>=Phase.Dragons => current,
+            29050 or >=26810 and <=26823 or 26402 => Phase.Eyes,
+            >=27526 and <=27544 or 25546 or 25547 or 29346 => Phase.Dark,
+            26215 => Phase.Dark, // Surrender: stop attacking until the dragons arrive.
+            >=27937 and <=27975 or 26409 or 28903 or >=29739 and <=29741 => Phase.Dragons,
+            29156 or 29752 or >=28049 and <=28065 or 28114 or 28115 or >=29452 and <=29457 or >=28206 and <=28209 => Phase.King,
+            _ when current==Phase.None => e.Base switch {
+                0x313C=>Phase.Thordan,0x3143=>Phase.Dark,0x3148=>Phase.King,0x3139 or 0x313A or 0x313B=>Phase.Vault,_=>current },
+            _ => current
+        };
+        if (e.Kind==Kind.Gain) return e.Id switch {
+            562=>Phase.Thordan, >=2755 and <=2757 or >=3004 and <=3006=>Phase.Nidhogg,
+            2775 or 2776=>Phase.Eyes, 2976 or 2833=>Phase.Dark,
+            2896 or 2898 or 2899 or 2758 or 2759=>Phase.Dragons,
+            2056 when e.Base==0x3148 && e.Param is 0x12A or 0x12B=>Phase.King,
+            _=>current
+        };
+        if (e.Kind==Kind.Icon) return e.Id switch {
+            234=>Phase.Vault, 330 or 50 or 51 or 285=>Phase.Thordan, >=319 and <=321=>Phase.Nidhogg,
+            286 or 287=>Phase.Eyes, 14 or 20=>Phase.Dark,_=>current
+        };
+        if (e.Kind==Kind.Link) return e.Id switch {
+            51 or 52=>Phase.Eyes,5=>Phase.Dark,194 or 195 or 196=>Phase.Dragons,_=>current
+        };
+        return current;
+    }
+    void Dispatch(in Signal e)
+    {
+        Phase next=Enter(e,f.Phase);
+        if (next<f.Phase && !(next==Phase.Thordan && f.Phase==Phase.Rewind && e.Kind is Kind.Cast or Kind.Hit && e.Id==25544)) return;
+        if (next!=f.Phase) {
+            f.JoinedLate=f.Phase==Phase.None && next==Phase.King && e.Id is not (29156 or 29752);
+            f.Phase=next; firstIcon=0; banner=null;
+            mechanic=next switch {
+                Phase.Vault=>new Vault(),Phase.Thordan=>new Thordan(),Phase.Nidhogg=>new Nidhogg(),
+                Phase.Eyes=>new Eyes(),Phase.Rewind=>new Rewind(),Phase.Dark=>new Dark(),
+                Phase.Dragons=>new Dragons(),Phase.King=>new King(),_=>null
+            };
+            ClearDisplay();
+        }
+        if (e.Kind is Kind.Cast or Kind.Hit) {
+            if (f.Phase==Phase.Vault && mechanic is Vault && e.Id is 25313 or 25314 or 25316 or 25366)
+                mechanic=new Rewind();
+            if (e.Id==25302) firstIcon=234;
+            if (e.Id==25555) firstIcon=330;
+            if (e.Id is 25303 or 25565 or 25569 or 25310) firstIcon=0;
+            if (e.Id==27973 && !readingMarks) StartMarks();
+        }
+        mechanic?.Event(e,f);
+        if (!f.Practice) mitigation.Event(e,f);
+    }
+    static bool ActionId(uint id) => id is >=25292 and <=25316 or 25321 or >=25365 and <=25370 or
+        >=25531 and <=25588 or 26215 or >=26376 and <=26396 or 26402 or 26409 or 26416 or
+        >=26810 and <=26823 or 26971 or >=27526 and <=27544 or >=27937 and <=27975 or
+        >=28049 and <=28065 or 28114 or 28115 or >=28206 and <=28209 or 28531 or 28532 or
+        >=28590 and <=28592 or 28650 or 28651 or 28903 or 29050 or 29156 or 29346 or 29365 or
+        >=29452 and <=29457 or >=29563 and <=29564 or >=29739 and <=29741 or >=29750 and <=29752;
+    static bool StatusId(uint id) => id is 562 or 769 or 860 or 960 or 1195 or 1203 or 1826 or 1934 or 1951 or 2056 or 2661 or 2707 or 2733 or 2748 or 2749 or
+        >=2755 and <=2759 or >=2775 and <=2777 or 2833 or >=2896 and <=2903 or 2976 or >=3004 and <=3006 or 3131 or 3133;
+    static bool Ground(uint id) => id is 25294 or 25321 or 25370 or 25564 or 25567 or 25570 or 25573 or
+        27537 or 27542 or 28591 or 29564 or 28651 or 28061;
+    static Vector2? Point(Vector3 p) => Inside(Xz(p),50)?Xz(p):null;
+    static bool RelevantNpc(uint id) => id is 0x233C or 0x2E22 or 0x312F or 0x3130 or >=0x3139 and <=0x3148 or
+        >=0x3156 and <=0x315F or >=0x3166 and <=0x3168 or 0x330E or 0x330F or 0x333D or 0x333E or 0x333F or
+        0x33B6 or 0x35C9 or 0x3660;
+
+    // Wroth may use player-placed party signs. Never mistake a sign left
+    // from a previous mechanic for a new instruction. Read only, no marking.
+    readonly (ulong Target,long Stamp)[] oldMarks=new (ulong,long)[10];
+    bool readingMarks;
+    unsafe void StartMarks()
+    {
+        if (f.Practice || replay) return;
+        var controller=FFXIVClientStructs.FFXIV.Client.Game.UI.MarkingController.Instance();
+        if (controller==null) return;
+        for (int i=0;i<10;i++) oldMarks[i]=(controller->Markers[i].Id,controller->MarkerTimes[i]);
+        readingMarks=true;
+    }
+    unsafe void CaptureMarks()
+    {
+        f.Marks.Clear();
+        if (!readingMarks) return;
+        var controller=FFXIVClientStructs.FFXIV.Client.Game.UI.MarkingController.Instance();
+        if (controller==null) return;
+        for (int i=0;i<10;i++) {
+            if (i is 4 or 7) continue;
+            ulong id=controller->Markers[i].Id;
+            if (id==0 || id>uint.MaxValue || !f.Players.ContainsKey((uint)id)) continue;
+            if (id!=oldMarks[i].Target || controller->MarkerTimes[i]>oldMarks[i].Stamp) f.Marks[(uint)id]=i+1;
+        }
+    }
+    void Member(IPlayerCharacter player)
+    {
+        if (!f.Players.TryAdd(player.EntityId,Xz(player.Position))) return;
+        foreach (var status in player.StatusList) if (StatusId(status.StatusId)) f.Statuses.Add((player.EntityId,status.StatusId));
+    }
+    readonly List<Signal> observed=new(16);
+    unsafe void Snapshot(IPlayerCharacter me)
+    {
+        snapshotAt=f.T+50;
+        f.Players.Clear(); f.Actors.Clear(); f.Statuses.Clear(); observed.Clear();
+        Member(me);
+        int healers=0;
+        bool sch=false;
+        foreach (var pc in Controller.GetPartyMembers()) {
+            Member(pc);
+            if (pc.GetRole()==CombatRole.Healer && pc.ClassJob.RowId!=0) {
+                healers++; sch|=pc.ClassJob.RowId==28;
+            }
+        }
+        f.Scholar=healers==2?sch:null;
+        if (f.Practice) foreach (var bot in Svc.Party) {
+            if (!f.Players.ContainsKey(bot.EntityId) && bot.EntityId.GetObject() is IPlayerCharacter pc) Member(pc);
+            foreach (var status in bot.Statuses) if (StatusId(status.StatusId)) f.Statuses.Add((bot.EntityId,status.StatusId));
+        }
+        CaptureMarks();
+        foreach (var obj in Svc.Objects) {
+            uint b=obj.BaseId;
+            if (b is 0x1E8910 or >=0x1EB682 and <=0x1EB687 && obj is IEventObj floor) {
+                if (floor.Struct()->EventState!=7 && Point(floor.Position) is Vector2 p)
+                    f.Actors.Add(new(floor.EntityId,b,p,floor.Rotation));
+                continue;
+            }
+            if (!RelevantNpc(b) || obj is not IBattleNpc n) continue;
+            if (Point(n.Position) is Vector2 at)
+                f.Actors.Add(new(n.EntityId,b,at,n.Rotation,n.IsDead,n.IsTargetable,(uint)n.TargetObjectId,n.HitboxRadius));
+            foreach (var status in n.StatusList) if (StatusId(status.StatusId)) f.Statuses.Add((n.EntityId,status.StatusId));
+            if (!n.IsCasting || n.Address==0) continue;
+            var info=((Battle*)n.Address)->GetCastInfo();
+            if (info!=null && info->IsCasting && info->ActionType==1 && ActionId(info->ActionId))
+                observed.Add(CastData(n.EntityId,info->ActionId,n));
+        }
+        // A reload mid-mechanic can still see a cast on the actor. Process
+        // those only after all actors for this frame are available.
+        foreach (var e in observed) Cast(e);
+    }
+    readonly Dictionary<(uint,uint),long> casts=new();
+    unsafe Signal CastData(uint source,uint id,IBattleNpc? actor,Splatoon.Memory.PacketActorCast* packet=null)
+    {
+        long t=f.T;
+        uint target=0;
+        Vector2? pos=actor==null || Ground(id)?null:Point(actor.Position);
+        float? facing=actor?.Rotation;
+        if (actor!=null && actor.Address!=0) {
+            var info=((Battle*)actor.Address)->GetCastInfo();
+            if (info!=null && info->IsCasting && info->ActionType==1 && info->ActionId==id) {
+                if (Ground(id)) pos=Point(info->TargetLocation);
+                facing=info->Rotation; target=(uint)info->TargetId;
+                if (info->CurrentCastTime is >0 and <45) t-=(long)(info->CurrentCastTime*1000);
+            }
+        }
+        if (packet!=null) {
+            if (Ground(id) || pos==null) pos=Point(packet->Position)??pos;
+            if (packet->TargetID!=0) target=packet->TargetID;
+            facing=packet->Rotation;
+        }
+        return new(t,Kind.Cast,id,source,target==0xE0000000?0:target,pos,
+            facing is float r && float.IsFinite(r)?r:null,actor?.BaseId??0);
+    }
+    void Cast(in Signal e)
+    {
+        if (Ground(e.Id) && e.Pos==null) return; // wait for the actual target, not a stale helper
+        var key=(e.Source,e.Id);
+        if (e.Source!=0 && casts.TryGetValue(key,out long when) && e.T-when<1000) return;
+        casts[key]=e.T;
+        Dispatch(e);
+    }
+    public override unsafe void OnStartingCast(uint source,uint id)
+    {
+        if (ActionId(id) && Ready(true)) Cast(CastData(source,id,source.GetObject() as IBattleNpc));
+    }
+    public override unsafe void OnStartingCast(uint source,Splatoon.Memory.PacketActorCast* packet)
+    {
+        if (packet!=null && packet->ActionType==1 && ActionId(packet->ActionID) && Ready(true))
+            Cast(CastData(source,packet->ActionID,source.GetObject() as IBattleNpc,packet));
+    }
+    public override void OnActionEffectEvent(ActionEffectSet set)
+    {
+        if (set.Action?.RowId is not uint id) return;
+        if (id is 7549 or 7560 or 7405 or 16889 or 16012 or 2887 or 25857) {
+            if (set.Source?.EntityId==BasePlayer?.EntityId && Ready() && !f.Practice)
+                mitigation.Event(new(f.T,Kind.Hit,id,f.Me),f);
+            return;
+        }
+        if (id is 7551 or 7538 && mechanic is Vault && Ready()) {
+            uint interrupted=set.Target?.EntityId??(uint)set.Header.AnimationTargetId;
+            Dispatch(new(f.T,Kind.Hit,id,Target:interrupted));
+            return;
+        }
+        if (id==204 && f.Phase==Phase.Dark && Ready()) {
+            Dispatch(new(f.T,Kind.Hit,id,set.Source?.EntityId??0));
+            return;
+        }
+        if (!ActionId(id) || set.Source is IPlayerCharacter || !Ready(true)) return;
+        var src=set.Source;
+        uint source=src?.EntityId??set.SourceCharacter?.GameObject.EntityId??0;
+        uint target=set.Target?.EntityId??(uint)set.Header.AnimationTargetId;
+        uint[]? victims=null;
+        if (set.TargetEffects is {Length:>0} hits) {
+            Span<uint> players=stackalloc uint[8];
+            int count=0;
+            foreach (var hit in hits) {
+                uint who=(uint)hit.TargetID;
+                if (who==0 || players[..count].Contains(who) || f.Seat(who)<0 && who.GetObject() is not IPlayerCharacter) continue;
+                players[count++]=who;
+                if (count==8) break;
+            }
+            if (count==1 && (target is 0 or 0xE0000000 || target==source)) target=players[0];
+            if (count>1 || count==1 && target!=players[0]) victims=players[..count].ToArray();
+        }
+        Vector2? pos=Ground(id)?Point(set.Position):src!=null?Point(src.Position):f.At(source);
+        Dispatch(new(f.T,Kind.Hit,id,source,target,pos,src?.Rotation,src?.BaseId??0,Targets:victims));
+    }
+    void Observe(Kind kind,uint source,uint id,uint target=0,int param=0,float remaining=0)
+    {
+        if (!Ready()) return;
+        var obj=source.GetObject();
+        if (kind==Kind.Gain) f.Statuses.Add((source,id));
+        if (kind==Kind.Lose) f.Statuses.Remove((source,id));
+        Dispatch(new(f.T,kind,id,source,target,obj!=null?Point(obj.Position):f.At(source),obj?.Rotation,obj?.BaseId??0,param,remaining));
+    }
+    public override void OnGainBuffEffect(uint sourceId,FFXIVClientStructs.FFXIV.Client.Game.Status status)
+    {
+        if (StatusId(status.StatusId)) Observe(Kind.Gain,sourceId,status.StatusId,sourceId,status.Param,status.RemainingTime);
+    }
+    public override void OnUpdateBuffEffect(uint sourceId,FFXIVClientStructs.FFXIV.Client.Game.Status status) => OnGainBuffEffect(sourceId,status);
+    public override void OnRemoveBuffEffect(uint sourceId,FFXIVClientStructs.FFXIV.Client.Game.Status status)
+    {
+        if (StatusId(status.StatusId)) Observe(Kind.Lose,sourceId,status.StatusId,sourceId);
+    }
+    public override void OnTetherCreate(uint source,uint target,uint data2,uint data3,uint data5) => Observe(Kind.Link,source,data3,target);
+    public override void OnTetherRemoval(uint source,uint data2,uint data3,uint data5) => Observe(Kind.Unlink,source,data3);
+    public override void OnMapEffect(uint position,ushort data1,ushort data2) => Observe(Kind.Map,0,position,data2,data1);
+    public override void OnObjectEffect(uint target,uint data1,uint data2) => Observe(Kind.Object,target,data1,param:(int)data2);
+
+    // The game shifts overhead icon IDs per instance. Only calibrate on
+    // the two unambiguous opening waves. Stable VFX paths let late joins
+    // resolve shapes without treating an arbitrary icon as the first one.
+    uint? markerOffset;
+    uint firstIcon;
+    readonly Dictionary<(uint,uint),long> icons=new();
+    void Icon(uint target,uint id)
+    {
+        if (id is not (14 or 20 or 50 or 51 or 234 or >=281 and <=287 or >=319 and <=321 or 330)) return;
+        if (icons.TryGetValue((target,id),out long time) && f.T-time<900) return;
+        icons[(target,id)]=f.T;
+        Dispatch(new(f.T,Kind.Icon,id,target,target,f.At(target)));
+    }
+    public override void OnActorControl(uint sourceId,uint command,uint p1,uint p2,uint p3,uint p4,
+        uint p5,uint p6,uint p7,uint p8,ulong targetId,byte replaying)
+    {
+        if (command==407 && p1==0x1E43) Observe(Kind.Timeline,sourceId,p1);
+        if (command!=34 || !Ready() || f.Seat(sourceId)<0 && sourceId.GetObject() is not IPlayerCharacter) return;
+        if (markerOffset==null && firstIcon!=0) markerOffset=unchecked(p1-firstIcon);
+        if (markerOffset is uint offset) Icon(sourceId,unchecked(p1-offset));
+    }
+    public override void OnVFXSpawn(uint target,string path)
+    {
+        uint id=path switch {
+            "vfx/lockon/eff/lockon6_t0t.avfx"=>234,
+            "vfx/lockon/eff/r1fz_firechain_01x.avfx"=>281,
+            "vfx/lockon/eff/r1fz_firechain_02x.avfx"=>282,
+            "vfx/lockon/eff/r1fz_firechain_03x.avfx"=>283,
+            "vfx/lockon/eff/r1fz_firechain_04x.avfx"=>284,
+            "vfx/lockon/eff/r1fz_skywl_s9x.avfx"=>330,
+            "vfx/lockon/eff/m0244trg_a1t.avfx"=>50,
+            "vfx/lockon/eff/m0244trg_a2t.avfx"=>51,
+            "vfx/lockon/eff/r1fz_holymeteo_s12x.avfx"=>285,
+            "vfx/lockon/eff/r1fz_lockon_num01_s5x.avfx"=>319,
+            "vfx/lockon/eff/r1fz_lockon_num02_s5x.avfx"=>320,
+            "vfx/lockon/eff/r1fz_lockon_num03_s5x.avfx"=>321,
+            "vfx/lockon/eff/m0005sp_19o0t.avfx"=>14,
+            "vfx/lockon/eff/bahamut_wyvn_glider_target_02tm.avfx"=>20,
+            _=>0
+        };
+        if (id!=0 && Ready()) Icon(target,id);
+        if (path is "vfx/common/eff/m0678_firesword_stlp_c0x.avfx" or "vfx/common/eff/m0678_icesword_stlp_c0x.avfx"
+            && target.GetObject()?.BaseId==0x3148)
+            Observe(Kind.Gain,target,2056,target,path.Contains("firesword",StringComparison.Ordinal)?0x12A:0x12B);
+    }
+
+    const uint Mint=0xFFE1FF5A,Ink=0xFF211208,Amber=0xFF45CCFF,Pink=0xFFD85BFF;
+    static readonly Cue MissingSlot=new("CHECK DPS POSITION · /splatoon p");
+    Cue? previous;
+    bool pointed;
+    string? banner;
+    (string Text,int Yards,int Ticks,bool Holding) lastLabel;
+    string label="";
+
+    public override void OnSetup()
+    {
+        void Ring(string name,uint color,float width) => Controller.RegisterElement(name,new Element(0) {
+            Enabled=false,Filled=false,color=color,thicc=width,radius=width==0?0:.56f,
+            overlayTextColor=color,overlayBGColor=0xF3211208,overlayVOffset=width==0?1.8f:.95f,overlayFScale=1.15f
+        });
+        Ring("AfterOutline",Ink,14); Ring("After",Pink,8);
+        Ring("Outline",Ink,12); Ring("Move",Mint,7); Ring("Message",Amber,0);
+    }
+    void Show(string key,Vector2 pos,uint color,string text="",bool line=false)
+    {
+        if (!Controller.TryGetElementByName(key,out var e)) return;
+        e.SetRefPosition(new Vector3(pos.X,0,pos.Y));
+        e.Enabled=true; e.color=e.overlayTextColor=color; e.overlayText=text;
+        e.tether=line; e.LineEndA=line && key=="Move"?LineEnd.Arrow:LineEnd.None;
+    }
+    void ClearDisplay()
+    {
+        Controller.Hide();
+        if (previous!=null && f.C.LogChanges) PluginLog.Information($"[DSR personal v2] {f.T} cue ended");
+        previous=null;
+    }
+    static bool OnFloor(Vector2 p,Phase phase) => phase switch {
+        Phase.Vault => MathF.Abs(p.X-100)<22 && MathF.Abs(p.Y-100)<22,
+        Phase.Dragons or Phase.Nidhogg or Phase.Eyes or Phase.King => MathF.Abs(p.X-100)<21 && MathF.Abs(p.Y-100)<21,
+        _ => Inside(p,20.99f)
+    };
+    internal void Render(Cue? cue,Frame frame)
+    {
+        if (cue==null) { if (previous!=null) ClearDisplay(); return; }
+        if (previous!=null) Controller.Hide();
+        if (cue.To is Vector2 outside && !OnFloor(outside,frame.Phase)) cue=new(cue.Text+" · CHECK POSITION",Due:cue.Due);
+        bool line=false,hold=false;
+        int yards=0;
+        if (cue.To is Vector2 end && !cue.MarkerOnly) {
+            float distance=Vector2.Distance(frame.Here,end);
+            // Once on the ring, small position corrections shouldn't toggle
+            // the arrow each frame. A changed target never inherits the hold.
+            bool staying=!pointed && previous is {MarkerOnly:false,To:Vector2 old} &&
+                old==end && previous.Arrival==cue.Arrival && previous.Text==cue.Text;
+            float slack=staying?MathF.Min(.2f,cue.Arrival*.5f):0;
+            hold=cue.Reached ?? distance<=cue.Arrival+slack;
+            line=!hold;
+            if (line && frame.C.Distances) yards=(int)MathF.Ceiling(distance);
+        }
+        int ticks=frame.C.Countdowns && cue.Due>frame.T?(int)((cue.Due-frame.T+99)/100):0;
+        if (lastLabel!=(cue.Text,yards,ticks,hold)) {
+            lastLabel=(cue.Text,yards,ticks,hold);
+            label=hold && !cue.Text.StartsWith("HOLD",StringComparison.Ordinal) && !cue.Text.StartsWith("WAIT",StringComparison.Ordinal)
+                ? "HOLD · "+cue.Text : cue.Text;
+            if (yards>0) label+=$" · {yards}y";
+            if (ticks>0) label+=$" · {ticks/10}.{ticks%10}s";
+        }
+        if (frame.C.Previews && !cue.MarkerOnly && cue.Later is Vector2 later && OnFloor(later,frame.Phase) &&
+            Vector2.DistanceSquared(later,cue.To??frame.Here)>=1) {
+            Show("AfterOutline",later,Ink);
+            Show("After",later,Pink,string.IsNullOrEmpty(cue.After)?"NEXT":cue.After);
+        }
+        if (cue.To is Vector2 goal) {
+            Show("Outline",goal,Ink,line:line);
+            Show("Move",goal,cue.MarkerOnly?Amber:Mint,label,line);
+        } else Show("Message",frame.Here,Amber,label);
+        if (frame.C.LogChanges && (previous!=cue || pointed!=line))
+            PluginLog.Information($"[DSR personal v2] {frame.T} {frame.Slot} {frame.Phase} {cue.Text} here={frame.Here:F1} to={cue.To:F1} next={cue.Later:F1} arrow={line} due={cue.Due}");
+        previous=cue; pointed=line;
+    }
+    public override void OnUpdate()
+    {
+        bool ready=Ready();
+        if (BasePlayer is not {IsDead:false,CurrentHp:>0} || !ready || !Inside(f.Here,32)) {
+            banner=null;
+            if (!ready && !locked && !betweenPulls && zone==Raid && Svc.Condition[ConditionFlag.InCombat] &&
+                BasePlayer is { IsDead:false } me && me.GetRole()==CombatRole.DPS) Render(MissingSlot,f);
+            else ClearDisplay();
+            return;
+        }
+        Render(mechanic?.Read(f),f);
+        string? reminder=(mechanic as Vault)?.Interrupt(f);
+        if (reminder==null && f.C.Mitigation && !f.Practice) reminder=mitigation.Read(f);
+        if (reminder!=null && reminder!=banner && f.C.LogChanges &&
+            (banner==null || reminder.EndsWith(" NOW",StringComparison.Ordinal)))
+            PluginLog.Information($"[DSR personal v2] {f.T} {f.Slot} {f.Phase} {reminder}");
+        banner=reminder;
+    }
+    // Interrupts and mitigation never replace the current movement instruction.
+    unsafe void DrawReminder()
+    {
+        if (banner is not string text || Svc.ClientState.TerritoryType!=zone ||
+            BasePlayer is not {IsDead:false,CurrentHp:>0} me || me.EntityId!=f.Me || me.ClassJob.RowId!=f.Job) return;
+        var view=ImGui.GetMainViewport();
+        float font=ImGui.GetFontSize(),ui=font/16f;
+        var pad=new Vector2(9,4)*ui;
+        var available=view.Size-2*pad;
+        if (available.X<=0 || available.Y<=0) return;
+        bool now=mechanic is Vault || text.EndsWith(" NOW",StringComparison.Ordinal);
+        var measure=ImGui.CalcTextSize(text);
+        float scale=MathF.Min(now?1.85f:1.5f,MathF.Min(available.X/measure.X,available.Y/measure.Y));
+        var size=measure*scale+2*pad;
+        var head=me.Position+Vector3.UnitY*me.Struct()->Height;
+        if (!Svc.GameGui.WorldToScreen(head,out var anchor) && !Svc.GameGui.WorldToScreen(me.Position,out anchor))
+            anchor=view.Pos+view.Size*.5f;
+        var p=anchor-new Vector2(size.X/2,size.Y+40*ui);
+        if (p.Y<view.Pos.Y && Svc.GameGui.WorldToScreen(me.Position,out var feet)) p.Y=feet.Y+24*ui;
+        p=Vector2.Clamp(p,view.Pos,view.Pos+view.Size-size);
+        var draw=ImGui.GetForegroundDrawList(view);
+        draw.AddRectFilled(p,p+size,now?0xFF00FFFF:Amber,5*ui);
+        draw.AddText(ImGui.GetFont(),font*scale,p+pad,0xFF000000,text);
+    }
+
+    // Ulti Strats Vault Toolbox 802461081524561; door preset 1-4 north, A-D south.
+    internal sealed class Vault : IMechanic
+    {
+        enum Step { Start, Opener, Donut, Blaze, Loose, North, South, Opposite, Dash, Tip, West, Shapes, Spread, Regroup, Dimension, Done }
+        Step step;
+        long due, until, firstSlash;
+        Vector2? grinnaux, away, tip, exit;
+        bool full, heldOut;
+        readonly HashSet<uint> north = new(), south = new();
+        readonly Dictionary<uint,(Vector2 Pos,long Since)> claims = new(3);
+        Vector2 start;
+        long chooseUntil;
+        int lane = -1;
+        uint shape, circle, partner;
+        int circleSide = -1;
+        uint interruptCaster;
+        long interruptDue;
+        int interruptTick;
+        string? interruptText;
+
+        void Begin(Step next, long expires, long countdown = 0)
+        {
+            step = next;
+            until = expires;
+            due = countdown;
+        }
+
+        // Only Adelphel's wall spawn is a tell. Quantize away the small spawn offset:
+        // a 16y push needs to land precisely between the two tears.
+        static Vector2? Cardinal(Vector2? p)
+        {
+            if (p is not { } wall) return null;
+            int dir = Oct(wall);
+            return (dir & 1) == 0 && Vector2.DistanceSquared(wall, Clock(dir, 22)) < 4
+                ? Clock(dir, 1) - Centre : null;
+        }
+
+        void Second(long t)
+        {
+            firstSlash = t;
+            claims.Clear();
+            lane = -1;
+            Begin(Step.South, t + 9000, t + 7100);
+        }
+
+        public void Event(in Signal e, Frame f)
+        {
+            long t = e.T;
+            if (e.Kind == Kind.Icon)
+            {
+                uint who = e.Target != 0 ? e.Target : e.Source;
+                if (e.Id == 234 && step <= Step.South)
+                {
+                    if (step < Step.North) Begin(Step.North, t + 8500);
+                    if (step == Step.North && north.Count < 4) north.Add(who);
+                    else if (!north.Contains(who)) south.Add(who);
+                }
+                else if (e.Id is >= 281 and <= 284 && step <= Step.Shapes)
+                {
+                    if (step != Step.Shapes)
+                    {
+                        grinnaux = null;
+                        Begin(Step.Shapes, t + 9500);
+                    }
+                    if (who == f.Me) shape = e.Id;
+                    else if (e.Id == 281) circle = who;
+                }
+                return;
+            }
+            if (e.Kind == Kind.Link)
+            {
+                if (e.Id == 84 && step < Step.Opener) Begin(Step.Opener, t + 10000);
+                if (e.Id == 9 && (e.Source == f.Me || e.Target == f.Me)) partner = e.Source == f.Me ? e.Target : e.Source;
+                return;
+            }
+            if (e.Kind == Kind.Cast)
+            {
+                switch (e.Id)
+                {
+                    case 25300 when step == Step.Start:
+                        Begin(Step.Opener, t + 15000);
+                        break;
+                    case 25306 when step < Step.Donut:
+                        grinnaux = e.Pos;
+                        Begin(Step.Donut, t + 6500, t + 5000);
+                        break;
+                    case 25309 when step <= Step.Blaze:
+                        Begin(Step.Blaze, t + 6500, t + 5000);
+                        break;
+                    case 25302 when step <= Step.North && due == 0:
+                        Begin(Step.North, t + 8000, t + 6100);
+                        break;
+                    case 25300 when step is Step.Opposite or Step.Dash:
+                        away ??= -Cardinal(e.Pos);
+                        break;
+                    case 25308 when step < Step.West:
+                        grinnaux = e.Pos;
+                        away ??= -Cardinal(f.Npc(0x3139)?.Pos);
+                        if (step < Step.Opposite || step == Step.Opposite && due == 0)
+                            Begin(Step.Opposite, t + 5500, t + 4000);
+                        break;
+                    case 25296 when step < Step.West:
+                        Begin(Step.West, t + 11000);
+                        break;
+                    case 25310 when step <= Step.Shapes:
+                        if (step < Step.Shapes)
+                        {
+                            grinnaux = null;
+                            Begin(Step.Shapes, t + 9000);
+                        }
+                        break;
+                    case 25308 when step is Step.West or Step.Shapes && due == 0:
+                        grinnaux = e.Pos ?? f.Npc(0x313A)?.Pos;
+                        Begin(Step.Shapes, t + 6800, t + 4000);
+                        break;
+                    case 25296 when step is Step.Spread or Step.Regroup && interruptDue == 0:
+                        interruptCaster = e.Source;
+                        interruptDue = t + 4000;
+                        break;
+                    case 25306 or 25307 when step < Step.Dimension && step != Step.Donut && step != Step.Blaze:
+                        full = e.Id == 25307;
+                        grinnaux = e.Pos ?? f.Npc(0x313A)?.Pos;
+                        if (full && grinnaux is Vector2 origin)
+                        {
+                            heldOut = Vector2.DistanceSquared(f.Here, origin) >= 49;
+                            exit = heldOut ? f.Here : FullExit(origin, f);
+                        }
+                        Begin(Step.Dimension, t + 6200, t + 5000);
+                        break;
+                }
+                return;
+            }
+            if (e.Kind != Kind.Hit) return;
+            switch (e.Id)
+            {
+                case 25306 when step == Step.Donut:
+                    Begin(Step.Blaze, t + 6500, t + 5000);
+                    break;
+                case 25309 when step < Step.Loose:
+                    Begin(Step.Loose, t + 11500);
+                    break;
+                case 25302 when step <= Step.North:
+                    Begin(Step.North, t + 3000, t + 1100);
+                    break;
+                case 25365 when step <= Step.South:
+                    if (step < Step.South) Second(t - 6000);
+                    due = t + 1100;
+                    break;
+                case 25303 or 25582 when step <= Step.South:
+                    // Four lasers and one cone share a snapshot; don't count helpers.
+                    if (step < Step.South) Second(t);
+                    else if (t - firstSlash > 3500)
+                    {
+                        grinnaux = null;
+                        Begin(Step.Opposite, t + 9800);
+                    }
+                    break;
+                case 25308 when step <= Step.Opposite:
+                    away ??= -Cardinal(f.Npc(0x3139)?.Pos);
+                    Begin(Step.Dash, t + 5500);
+                    break;
+                case 25294 when step is Step.Opposite or Step.Dash:
+                    // Only dash one decides the safe quadrant; later dashes cross both axes.
+                    if (away is { } back && Cardinal(e.Pos) is { } side && Vector2.Dot(back, side) == 0)
+                        tip = Centre + (back + side) * 10.6f;
+                    Begin(Step.Tip, t + 9000);
+                    break;
+                case 25308 when step is Step.Shapes or Step.West:
+                    Begin(Step.Spread, t + 3700, t + 2500);
+                    break;
+                case 25311 when step < Step.Regroup:
+                    Begin(Step.Regroup, t + 6500);
+                    break;
+                case 25296 when e.Source == interruptCaster:
+                case 7551 or 7538 when interruptCaster != 0 && e.Target == interruptCaster:
+                    interruptDue = 0;
+                    break;
+                case 25306 or 25307 when step == Step.Dimension:
+                case 25292 or 25293:
+                    Begin(Step.Done, t);
+                    break;
+            }
+        }
+
+        internal string? Interrupt(Frame f)
+        {
+            if (interruptDue <= f.T || f.Job is not (23 or 31 or 38)) return null;
+            const string action = "HEAD GRAZE • ADELPHEL NOW";
+            if (!f.C.Countdowns) return action;
+            int tick = (int)((interruptDue - f.T + 99) / 100);
+            if (interruptTick != tick)
+            {
+                interruptTick = tick;
+                interruptText = $"{action} · {tick / 10}.{tick % 10}s LEFT";
+            }
+            return interruptText;
+        }
+
+        // Full Dimension is a 6y circle. Pick one exit at cast start, not a
+        // new radial every frame. Keep the player on their side where possible.
+        static Vector2? FullExit(Vector2 boss, Frame f)
+        {
+            Vector2 offset = f.Here - boss;
+            var outwards = offset.LengthSquared() < .01f ? Vector2.UnitY : Vector2.Normalize(offset);
+            for (int i = 0; i < 8; i++)
+            {
+                int turn = (i % 2 == 0 ? -i : i + 1) / 2;
+                var point = boss + Rotate(outwards, turn * MathF.PI / 4) * 7.5f;
+                if (MathF.Abs(point.X - 100) >= 21 || MathF.Abs(point.Y - 100) >= 21) continue;
+                if (offset.LengthSquared() >= 36 && Segment(boss, f.Here, point) <= 6) continue;
+                bool blocked = false;
+                foreach (var a in f.Actors)
+                    if (a.Base == 0x330F && !a.Dead && Segment(a.Pos, f.Here, point) <= 9) { blocked = true; break; }
+                if (!blocked) return point;
+            }
+            return null;
+        }
+        static Vector2 Ray(int i, bool second)
+        {
+            float z = second ? 1 : -1;
+            return Centre + new Vector2(i switch { 0 => -2, 1 => -1, 2 => 1, _ => 2 }, z * (i is 0 or 3 ? 1 : 2)) * 3.5f;
+        }
+
+        // A body crossing between two rays is not two settled lane claims.
+        // The 2y claim circles don't intersect. The wider beams can, so
+        // test actual collision risk separately from who owns which spot.
+        bool Settled(Frame f, uint id, out Vector2 point)
+        {
+            if (f.At(id) is not Vector2 p || Vector2.DistanceSquared(p, Centre) < 36)
+            {
+                claims.Remove(id);
+                point = default;
+                return false;
+            }
+            point = p;
+            if (!claims.TryGetValue(id, out var prior) || Vector2.DistanceSquared(prior.Pos, p) > .25f)
+            {
+                claims[id] = (p, f.T);
+                return false;
+            }
+            return f.T - prior.Since >= 300;
+        }
+
+        static int Claim(Vector2 p, bool second)
+        {
+            for (int i = 0; i < 4; i++)
+                if (Vector2.DistanceSquared(p, Ray(i, second)) <= 4) return i;
+            return -1;
+        }
+
+        static bool Overlap(Vector2 mine, Vector2 other) =>
+            Segment(mine, Centre, Centre + (other - Centre) * 2) < 4 ||
+            Segment(other, Centre, Centre + (mine - Centre) * 2) < 4;
+
+        Cue Slash(Frame f)
+        {
+            bool second = step == Step.South;
+            bool marked = second ? south.Contains(f.Me) : north.Contains(f.Me);
+            bool stack = second && north.Contains(f.Me);
+            if (!marked && !stack)
+            {
+                if (north.Count == 4) marked = second;
+                else if (!second || south.Count != 4) return new("CHECK LASER MARK", Due: due);
+                stack = !marked;
+            }
+            if (stack) return new(second ? "STACK N" : "STACK S", Clock(second ? 0 : 4, 4.5f), Due: due);
+
+            if (lane < 0)
+            {
+                start = f.Here;
+                chooseUntil = Inside(start, 5.5f) ? f.T + 1000 : 0;
+                lane = f.Melee ? (f.First ? 1 : 2) : (f.First ? 0 : 3);
+                if (MathF.Abs(start.X - Centre.X) >= 1)
+                    for (int i = 0; i < 4; i++)
+                        if (Vector2.DistanceSquared(start, Ray(i, second)) < Vector2.DistanceSquared(start, Ray(lane, second)))
+                            lane = i;
+            }
+            if (second && south.Count < 4 && north.Count == 4)
+                foreach (uint id in f.Seats)
+                    if (id != 0 && !north.Contains(id)) south.Add(id);
+
+            // Only flex while still staged, and only for three distinct,
+            // stationary claims. Starting the walk locks it through impact.
+            if (Vector2.DistanceSquared(start, f.Here) > .25f) chooseUntil = 0;
+            int occupied = 0;
+            Span<Vector2> others = stackalloc Vector2[3];
+            int count = 0;
+            foreach (uint id in second ? south : north)
+            {
+                if (id == f.Me || !Settled(f, id, out var p)) continue;
+                others[count++] = p;
+                if (f.T < chooseUntil)
+                {
+                    int slot = Claim(p, second);
+                    if (slot >= 0) occupied |= 1 << slot;
+                }
+                if (count == 3) break;
+            }
+            if (BitOperations.PopCount((uint)occupied) == 3)
+            {
+                lane = BitOperations.TrailingZeroCount(~(uint)occupied);
+                chooseUntil = 0;
+            }
+
+            var goal = Ray(lane, second);
+            bool correct = false;
+            foreach (var other in others[..count])
+            {
+                if (Overlap(goal, other))
+                    return new("LASER • CHECK SPACING", goal, Due: due, MarkerOnly: true);
+                if (Vector2.DistanceSquared(f.Here, goal) < 1 && Overlap(f.Here, other)) correct = true;
+            }
+            return new Cue(second ? "FLEX S • LASER" : "FLEX N • LASER", goal, second ? null : Clock(0, 4.5f),
+                second ? "" : "STACK N", due, .25f) { Reached = correct ? false : null };
+        }
+
+        int ShapeSide(Frame f)
+        {
+            if (shape == 282) return 7;
+            if (shape == 283) return 5;
+            if (shape != 281) return -1;
+            uint other = circle != 0 ? circle : partner;
+            // All DPS preposition west. Honor an east claim; if neither has gone
+            // east, break the circle tie west to east in DPS slot order.
+            if (circleSide < 0 && other != 0)
+            {
+                if (f.At(other) is { } p && p.X > Centre.X + 2) circleSide = 6;
+                else if (f.Here.X > Centre.X + 2) circleSide = 2;
+                else
+                {
+                    int seat = f.Seat(other);
+                    if (seat >= 4 && seat != f.Index) circleSide = f.Index < seat ? 6 : 2;
+                }
+            }
+            return circleSide;
+        }
+
+        Cue Shapes(Frame f)
+        {
+            // Use the fixed formation while Grinnaux is moving. Only Faith
+            // Unmoving supplies the actual launch origin; never chase him.
+            Vector2? origin = due == 0 ? Centre : grinnaux;
+            int dir = ShapeSide(f);
+            string label = dir switch
+            {
+                7 => "TRIANGLE NW", 5 => "SQUARE SW", 6 => "CIRCLE W", 2 => "CIRCLE E",
+                _ => shape == 281 ? "CIRCLE • SPLIT E/W" : "CHECK SHAPE"
+            };
+            if (dir < 0) return new(label, Due: due);
+            // The door is a 44y square. Aim from the actual cast origin, then
+            // continue outward after knockback to finish snapping the chain.
+            Vector2 edge = Clock(dir, dir is 2 or 6 ? 20.5f : 25);
+            if (step == Step.Spread) return new("BREAK • SPREAD", edge, Due: due);
+            if (origin is not { } boss) return new(label, Due: due);
+            Vector2 landing = Clock(dir, dir is 2 or 6 ? 19.5f : 21);
+            Vector2 delta = landing - boss;
+            if (delta.LengthSquared() < 17 * 17) return new(label, edge, Due: due, MarkerOnly: true);
+            return new(label, landing - Vector2.Normalize(delta) * 16, edge, "TAKE KB", due, .32f);
+        }
+
+        public Cue? Read(Frame f)
+        {
+            if (f.T >= until) return null;
+            switch (step)
+            {
+                case Step.Opener: return new("STACK S", Clock(4, 4.4f));
+                case Step.Donut:
+                case Step.Blaze:
+                    Vector2? boss = grinnaux ?? f.Npc(0x313A)?.Pos;
+                    return new(step == Step.Blaze ? "STACK S" : "IN • STACK S", boss + new Vector2(0, 4.4f), Due: due);
+                case Step.Loose: return new("LOOSE SPREAD");
+                case Step.North:
+                case Step.South: return Slash(f);
+                case Step.Opposite:
+                    away ??= -Cardinal(f.Npc(0x3139)?.Pos);
+                    return away == null && due == 0 ? null : new("ANTI-KB • OPPOSITE", (grinnaux ?? Centre) + away * 3.8f, Due: due, Arrival: .28f);
+                case Step.Dash: return new("WATCH FIRST DASH", Centre + away * 10.6f);
+                case Step.Tip:
+                    if (tip is not { } to) return new("STAR TIP • FIRST DASH SIDE");
+                    foreach (var a in f.Actors)
+                    {
+                        if (a.Base != 0x330F || a.Dead) continue;
+                        if (Vector2.DistanceSquared(a.Pos, to) <= 81) return new("STAR TIP • STAY INSIDE RIFT");
+                        if (Segment(a.Pos, f.Here, to) <= 9) return new("CURVE IN • STAR TIP", to, MarkerOnly: true);
+                    }
+                    return new("STAR TIP", to, Arrival: .45f);
+                case Step.West: return new("SHAPES • PREP W", Clock(6, 3.5f));
+                case Step.Shapes:
+                case Step.Spread: return Shapes(f);
+                case Step.Regroup: return new("REGROUP", Centre);
+                case Step.Dimension:
+                    if (!full) return new("IN", grinnaux, Due: due, Arrival: 5);
+                    if (grinnaux is not Vector2 centre) return new("OUT", Due: due);
+                    float radiusSq = Vector2.DistanceSquared(f.Here, centre);
+                    if (radiusSq >= 49) heldOut = true;
+                    else if (heldOut && radiusSq < 6.8f * 6.8f)
+                    {
+                        // Only a new departure from safety can require another
+                        // exit. Never point across the disk to the original side.
+                        heldOut = false;
+                        if (exit is not Vector2 old || Vector2.Dot(f.Here - centre, old - f.Here) < 0)
+                            exit = FullExit(centre, f);
+                    }
+                    return new Cue("OUT", exit, Due: due) { Reached = heldOut };
+                default: return null;
+            }
+        }
+    }
+
+    // Both prisons use HMRT, E/W/E/W (Toolboxes 802461081524561 and 999851866521561).
+    internal sealed class Rewind : IMechanic
+    {
+        static readonly Vector2 Prison = new(89, 100);
+        readonly HashSet<uint> skyblind = new();
+        Vector2? charibert;
+        int wave, carriedWave;
+        long until, next, lastCone, carriedAt, dropDue, spearDue;
+        bool dropped, pureEnded;
+
+        void Cone(long t)
+        {
+            if (wave != 0 && t - lastCone <= 2500) return;
+            ++wave;
+            lastCone = t;
+            next = t + 5000;
+        }
+
+        void Carry()
+        {
+            if (carriedWave != 0) return;
+            carriedAt = lastCone;
+            carriedWave = wave;
+        }
+
+        public void Event(in Signal e, Frame f)
+        {
+            long t = e.T;
+            switch (e.Kind, e.Id)
+            {
+                case (Kind.Hit, 25313) when until == 0:
+                    until = t + 40000;
+                    break;
+                case (Kind.Cast, 25316) when next == 0 && wave == 0:
+                    charibert = e.Pos;
+                    next = t + 15400;
+                    until = t + 37500;
+                    break;
+                case (Kind.Hit, 25369):
+                    // Two simultaneous cones, five seconds between pairs.
+                    Cone(t);
+                    if (e.Has(f.Me) && !dropped) Carry();
+                    break;
+                case (Kind.Gain, 2661):
+                    // Status updates can refine the timer but are not another pair of cones.
+                    if (skyblind.Add(e.Target)) Cone(t);
+                    if (e.Target == f.Me && !dropped)
+                    {
+                        Carry();
+                        if (e.Remaining > 0) dropDue = t + (long)(e.Remaining * 1000);
+                    }
+                    break;
+                case (Kind.Lose, 2661) when e.Target == f.Me:
+                case (Kind.Cast, 25370) when carriedWave != 0 && t - carriedAt > 3000 && e.Pos is { } p && Vector2.DistanceSquared(p, f.Here) < 9:
+                    dropped = true;
+                    break;
+                case (Kind.Hit, 25316):
+                    pureEnded = true;
+                    break;
+                case (Kind.Cast, 26971):
+                    pureEnded = true;
+                    spearDue = t + 11000;
+                    break;
+                case (Kind.Hit, 26971 or 25367):
+                    spearDue = -1;
+                    break;
+            }
+        }
+
+        public Cue? Read(Frame f)
+        {
+            if (pureEnded)
+            {
+                if (f.Phase != Phase.Rewind || spearDue < 0) return null;
+                if (f.Npc(0x2E22) is { } spear)
+                    return spear.Dead || !spear.Targetable ? null : new("KILL SPEAR", spear.Pos, Due: spearDue, MarkerOnly: true);
+                return f.T < spearDue ? new("KILL SPEAR", Due: spearDue) : null;
+            }
+            if (f.T >= until) return null;
+            // Stand north of Charibert at the pull-in point. Split the baits on
+            // his south side inside the prison; both DPS of a pair drop together.
+            charibert ??= f.Npc(0x313B)?.Pos;
+            float baitY = charibert is { Y: > 100 } c ? MathF.Min(c.Y + 1.8f, Prison.Y + 8.1f) : Prison.Y + 8.1f;
+            Vector2 bait = new(Prison.X + (f.First ? -2.4f : 2.4f), baitY);
+            int turn = f.Melee ? 2 : 3;
+            // If we actually caught an earlier cone, alternate with its pair.
+            bool west = carriedWave == 0 ? f.Melee : carriedWave % 2 == 0;
+            Vector2 drop = Prison + new Vector2(west ? -5.5f : 5.5f, 3);
+            if (!dropped && (carriedWave != 0 || f.Has(f.Me, 2661)))
+                return new(west ? "DROP W" : "DROP E", drop, Prison, "BACK IN", dropDue, .5f);
+            if (!dropped && wave == turn - 1)
+                return new(f.First ? "BAIT SW" : "BAIT SE", bait, drop, f.Melee ? "DROP W" : "DROP E", next, .4f);
+            if (!dropped && wave < turn - 1)
+                return new("STACK N", Prison, bait, f.First ? "BAIT SW" : "BAIT SE", next > 0 ? next + 5000 * (turn - 2 - wave) : 0);
+            return new("BACK IN", Prison);
+        }
+    }
+
+    internal sealed class Thordan : IMechanic
+    {
+        // NDX-6bF2djrDMB-v (Strength), 2CYKJu6IHzBdolZu (DRK), Src8CpFxCAUUuZEM (role adjust).
+        enum Part { Start, Bait, Side, Cleaves, Lightning, Rings, Dodge, Leaps, Soak, Rest, Swords, Middle, Ice, First, Run, Land, End, Swing, Done }
+        const float Degree = MathF.PI / 180, Edge = 19.5f;
+        static readonly string[] Faces = { "FACE N", "FACE NE", "FACE E", "FACE SE", "FACE S", "FACE SW", "FACE W", "FACE NW" };
+        Part part;
+        long expires, mercy, lightning, ringAt, leapDue, soakDue, gaze, iceDue, firstDue, secondDue, push, swing;
+        int thrusts, lane = -1, ring, north = -1, blueSide = -1, soak = -1;
+        Vector2? impact;
+        bool lightningHit;
+        Vector2 opener = Centre;
+        readonly HashSet<uint> blue = new();
+        readonly Vector2?[] leapTowers = new Vector2?[8];
+        readonly uint[] swords = new uint[2];
+        readonly HashSet<uint> flares = new();
+        int drk = -1, turn, eye = -1, severs;
+        Vector2? king;
+        long severAt;
+        bool looked, orbClear;
+        readonly HashSet<uint> prey = new();
+        // Each quadrant owns three possible edge towers (middle, CW, CCW). 12..15 are NE, SE, SW, NW.
+        readonly Vector2?[] first = new Vector2?[16], second = new Vector2?[8];
+        int firstCount, quadrant = -1, picked = -1, drops, gap;
+        long lastDrop;
+        bool markedRole, inner, signalled;
+        Vector2? back, flank;
+        int cuts;
+        bool right;
+        long lastCut;
+
+        void Advance(Part next, long now, int lifetime = 0)
+        {
+            if (next < part) return;
+            // A later cast in the same step can outlast the opening visual or icon.
+            expires = next == part ? Math.Max(expires, now + lifetime) : now + lifetime;
+            part = next;
+        }
+
+        public void Event(in Signal e, Frame f)
+        {
+            switch (e.Kind)
+            {
+                case Kind.Timeline when e.Id == 0x1E43 && part <= Part.Lightning:
+                    if (e.Base is >= 0x3159 and <= 0x315B) Thrust(e.Pos ?? f.At(e.Source));
+                    if (e.Base == 0x315D) impact ??= e.Pos ?? f.At(e.Source);
+                    break;
+                case Kind.Map when e.Id < 8 && e.Param == 1 && e.Target == 2:
+                    eye = (int)e.Id;
+                    break;
+                case Kind.Icon when e.Id == 330:
+                    if (part == Part.Start) Advance(Part.Leaps, e.T, 11000);
+                    blue.Add(e.Target);
+                    break;
+                case Kind.Icon when e.Id is 50 or 51:
+                    Advance(Part.Swords, e.T, 18000);
+                    swords[e.Id - 50] = e.Target;
+                    IdentifyKnights(f);
+                    break;
+                case Kind.Icon when e.Id == 285:
+                case Kind.Gain when e.Id == 562:
+                    prey.Add(e.Target);
+                    Advance(Part.Ice, e.T, 13000);
+                    break;
+                case Kind.Cast: Cast(e, f); break;
+                case Kind.Hit: Hit(e, f); break;
+            }
+        }
+
+        void Cast(in Signal e, Frame f)
+        {
+            long t = e.T;
+            switch (e.Id)
+            {
+                case 25544:
+                    if (part < Part.Lightning)
+                    {
+                        opener = e.Pos ?? f.Npc(0x313C)?.Pos ?? Centre;
+                        Advance(Part.Bait, t, 5000);
+                    }
+                    if (mercy == 0 || t > mercy + 5000) mercy = t + 3000;
+                    break;
+                case 25545: Dodge(t); break;
+                case 25555: Advance(Part.Lightning, t, 19000); break;
+                case 25556:
+                    Advance(Part.Lightning, t, 7500);
+                    Thrust(e.Pos ?? f.At(e.Source));
+                    break;
+                case 25548:
+                    Advance(Part.Lightning, t, 7500);
+                    if (lightning == 0) lightning = t + 5700;
+                    break;
+                case 25557: case 25558: impact = e.Pos ?? f.At(e.Source) ?? impact; break;
+                case 25563: case 25564: case 25550: case 25567:
+                    // Collapse can start during Mercy. Cache the tells, but stay out of the cones.
+                    if (part is not (Part.Rings or Part.Dodge) || t > expires) Advance(Part.Leaps, t, 12000);
+                    if (e.Id == 25550 && leapDue == 0) leapDue = t + 4700;
+                    if (e.Id == 25567 && e.Pos is { } tower)
+                    {
+                        leapTowers[Oct(tower)] = tower;
+                        if (soakDue == 0) soakDue = t + 11000;
+                    }
+                    break;
+                case 25542: case 25543: Advance(Part.Rest, t); break;
+                case 25569: Advance(Part.Swords, t, 26000); break;
+                case 25552:
+                    Advance(Part.Swords, t, 14000);
+                    if (gaze == 0) gaze = t + 4000;
+                    king ??= e.Pos ?? f.Npc(0x313C)?.Pos;
+                    IdentifyKnights(f);
+                    break;
+                case 25574: case 28590: case 28591: case 28592: case 29564:
+                    Advance(Part.Ice, t, 13000);
+                    if (e.Id == 29564 && e.Pos is { } spot)
+                    {
+                        int index = TowerIndex(spot);
+                        if (first[index] == null) ++firstCount;
+                        first[index] = spot;
+                        if (firstDue == 0) firstDue = t + 12000;
+                    }
+                    else if (iceDue == 0 && e.Id != 29564) iceDue = t + (e.Id is 28591 or 28592 ? 7500 : 7000);
+                    break;
+                case 28651 when e.Pos is { } end:
+                    second[Oct(end)] = end;
+                    if (secondDue == 0) secondDue = t + 11000;
+                    break;
+                case 25308:
+                    Advance(Part.Run, t, 6000);
+                    if (push == 0) push = t + 4000;
+                    break;
+                case 25536: case 25537:
+                    if (part == Part.Done || (part == Part.Swing && t - swing < 6000)) break;
+                    part = Part.Swing;
+                    swing = t;
+                    expires = t + 6500;
+                    right = e.Id == 25536;
+                    cuts = 0;
+                    lastCut = 0;
+                    var boss = f.Npc(0x313C);
+                    back = flank = null;
+                    if ((e.Pos ?? boss?.Pos) is { } at && (e.Rotation ?? boss?.Rotation) is { } facing)
+                    {
+                        var front = Forward(facing) * 3.5f;
+                        if (Inside(at - front)) back = at - front;
+                        var side = at + Rotate(front, (right ? 60 : -60) * Degree);
+                        if (Inside(side)) flank = side;
+                    }
+                    break;
+                case 25539: Advance(Part.Done, t); break;
+            }
+        }
+
+        void Dodge(long t)
+        {
+            if (part < Part.Lightning) Advance(Part.Side, t, 2200);
+            else if (part == Part.Rings) Advance(Part.Dodge, t, 2200);
+        }
+
+        void Hit(in Signal e, Frame f)
+        {
+            long t = e.T;
+            switch (e.Id)
+            {
+                case 25531 when part == Part.Start:
+                    opener = f.Npc(0x313C)?.Pos ?? Centre;
+                    Advance(Part.Bait, t, 13000);
+                    break;
+                case 25544: Dodge(t); break;
+                case 25545:
+                    if (part < Part.Lightning) Advance(Part.Cleaves, t, 5300);
+                    else Advance(Part.Leaps, t, 11500);
+                    break;
+                case 25555: Advance(Part.Lightning, t, 15000); break;
+                case 25549: lightningHit = true; break;
+                case >= 25558 and <= 25562:
+                    if (e.Id - 25557 <= ring) break;
+                    ring = (int)e.Id - 25557;
+                    ringAt = t;
+                    Advance(Part.Rings, t, 6700);
+                    if (ring >= 2) IdentifyNorth(f);
+                    if (ring == 5) Advance(Part.Leaps, t, 10000);
+                    break;
+                case 25565: case 25297: case 25579:
+                    if (part == Part.Leaps && ((e.Id == 25565) == blue.Contains(f.Me)))
+                    {
+                        soak = StrengthTower(f);
+                        Advance(Part.Soak, t, 5000);
+                    }
+                    break;
+                case 25567: case 25568: Advance(Part.Rest, t); break;
+                case 25569: Advance(Part.Swords, t, 21500); break;
+                case 25553: case 25554: looked = true; break;
+                case 25571:
+                    if (severs == 0 || t - severAt > 900) { ++severs; severAt = t; }
+                    FinishSever(t);
+                    break;
+                case 25295:
+                    if (e.Source != 0) flares.Add(e.Source);
+                    // A missed explosion elsewhere must not hide the local safe spot. The
+                    // third flare is on the rim; the fifth is on the chord between charges.
+                    if (!orbClear && turn != 0 && drk >= 0 && (e.Pos ?? f.At(e.Source)) is { } orb)
+                    {
+                        bool third = ((drk + turn) & 2) == 0;
+                        var target = Wall(drk, turn * 33.75f);
+                        if (third == !Inside(orb, 18) && (Vector2.DistanceSquared(orb, target) < 64 ||
+                            Vector2.DistanceSquared(orb, 2 * Centre - target) < 64)) orbClear = true;
+                    }
+                    FinishSever(t);
+                    break;
+                case 25575: case 28591: case 28592: Advance(Part.First, t, 5800); break;
+                case 29564:
+                    if (part < Part.Run) StartRun(f);
+                    Advance(Part.Run, t, 15000);
+                    break;
+                case 25577:
+                    if (drops == 0 || t - lastDrop > 700) { ++drops; lastDrop = t; }
+                    break;
+                case 25308: Advance(Part.Land, t, 4100); break;
+                case 28651: case 25534: Advance(Part.End, t); break;
+                case 25538 when part == Part.Swing:
+                    if (cuts == 0 || t - lastCut > 500) { ++cuts; lastCut = t; }
+                    break;
+            }
+        }
+
+        void FinishSever(long t)
+        {
+            if (flares.Count >= 18 && severs >= 4) Advance(Part.Middle, t, 6500);
+        }
+
+        void Thrust(Vector2? point)
+        {
+            if (lane >= 0 || point is not { } p || Inside(p, 16)) return;
+            thrusts |= 1 << (Oct(p) & 3);
+            // The intact axis runs between the numbered half (SW through NW plus S) and letters.
+            lane = thrusts switch { 14 => 0, 13 => 1, 11 => 2, 7 => 3, _ => -1 };
+        }
+
+        static Vector2 Wall(int oct, float degrees) => Centre + Rotate(Clock(oct, Edge) - Centre, degrees * Degree);
+
+        Cue? Strength(Frame f)
+        {
+            if (lane < 0) return part == Part.Lightning ? null : new("DODGE RINGS · BAIT IN LINE");
+            int axis = lane + (f.First ? 4 : 0);
+            // The first pulse can arrive slightly before the actual lightning damage.
+            if (part == Part.Lightning || (ring == 1 && !lightningHit && lightning != 0))
+                return new("LIGHTNING · SPREAD", Wall(axis, f.Melee ? 17 : -17), Due: lightning, Arrival: .45f);
+            var bait = Clock(axis, 6.5f);
+            var dodge = Clock((axis + (f.Melee ? 1 : 7)) & 7, 6);
+            if (part == Part.Dodge) return new("DODGE CONES", dodge);
+            if (impact == null && ring < 3) return new("DODGE RINGS · BAIT IN LINE", Later: bait);
+            if (ring < 3 && impact is { } epicentre)
+            {
+                // The safe side of the 12y ring depends on the actual epicentre, not light party.
+                // Regroup on the lane, just outside the ring we will cross (6y per pulse).
+                bool far = Vector2.Distance(bait, epicentre) > 11;
+                if (ring == 1 || far)
+                {
+                    var unit = Clock(axis, 1) - Centre;
+                    var offset = epicentre - Centre;
+                    float along = Vector2.Dot(offset, unit), radius = far ? 19.5f : 13.5f;
+                    float r = along + MathF.Sqrt(radius * radius - offset.LengthSquared() + along * along);
+                    var wait = Clock(axis, Math.Clamp(r, 14, Edge));
+                    return new(far ? "REGROUP · WAIT FOR 3" : "REGROUP · WAIT FOR 2", wait, bait, "THEN IN", ringAt + (far ? 3 - ring : 1) * 1900);
+                }
+            }
+            return new("LINE BAIT", bait, dodge, "THEN SIDE", mercy);
+        }
+
+        void IdentifyNorth(Frame f)
+        {
+            if (north >= 0) return;
+            if (f.Npc(0x3139) is { } a && f.Npc(0x3158) is { } b && !Inside(a.Pos, 5) && !Inside(b.Pos, 5))
+            {
+                int diff = (Oct(a.Pos) - Oct(b.Pos)) & 7;
+                if (diff is 2 or 6) north = Oct(Centre * 3 - a.Pos - b.Pos);
+            }
+            if (north < 0 && part == Part.Leaps && f.Npc(0x313C) is { } boss && !Inside(boss.Pos, 15)) north = Oct(boss.Pos);
+        }
+
+        // Blue and north stack towers are signalled, not job-priority assignments. Commit to a
+        // blue lane only on a clear choice (ours, or the last free lane), then stop sampling.
+        int BlueLane(Vector2 pos)
+        {
+            if (Inside(pos, 10)) return -1;
+            int relative = (Oct(pos) - north) & 7;
+            return relative is 2 or 4 or 6 ? relative : -1;
+        }
+
+        int FreeLane(Frame f)
+        {
+            int used = 0;
+            foreach (uint id in blue)
+            {
+                if (id == f.Me || f.At(id) is not { } pos) continue;
+                int side = BlueLane(pos);
+                if (side >= 0) used |= 1 << side;
+            }
+            int chosen = BlueLane(f.Here);
+            if (chosen >= 0 && (used & (1 << chosen)) == 0) return chosen;
+            return used switch { 0b0010100 => 6, 0b1000100 => 4, 0b1010000 => 2, _ => -1 };
+        }
+
+        int StrengthTower(Frame f)
+        {
+            IdentifyNorth(f);
+            if (north < 0) return -1;
+            if (blue.Contains(f.Me))
+            {
+                if (blueSide < 0) blueSide = FreeLane(f);
+                return blueSide < 0 ? -1 : (north + blueSide) & 7;
+            }
+            if (blue.Count != 3 || Inside(f.Here, 12) || Oct(f.Here) != north) return -1;
+            var rightAxis = Clock((north + 2) & 7, 1) - Centre;
+            float x = Vector2.Dot(f.Here - Centre, rightAxis);
+            int left = 0, rightCount = 0;
+            for (int i = 2; i < 8; i++)
+            {
+                uint id = f.Seats[i];
+                if (id == f.Me || blue.Contains(id) || f.Seat(id) != i || f.At(id) is not { } pos || Inside(pos, 12) || Oct(pos) != north) continue;
+                float dx = Vector2.Dot(pos - f.Here, rightAxis);
+                if (dx < -.25f) ++left;
+                if (dx > .25f) ++rightCount;
+            }
+            if (left + rightCount == 2) return (north + left + 7) & 7;
+            // A deliberate lateral call is enough even when another player is unavailable.
+            return MathF.Abs(x) > 1 ? (north + Math.Sign(x)) & 7 : -1;
+        }
+
+        Cue? Leaps(Frame f)
+        {
+            if (part == Part.Soak) return new(soak < 0 ? "TAKE CALLED TOWER" : "TAKE TOWER", soak >= 0 ? leapTowers[soak] : null, Due: soakDue);
+            IdentifyNorth(f);
+            if (!blue.Contains(f.Me))
+            {
+                if (blue.Count != 3) return null;
+                return new("STACK · SIGNAL L / MID / R", north >= 0 ? Clock(north, Edge) : null, Due: leapDue, Arrival: 2);
+            }
+            if (north < 0) return new("BLUE · AROUND KNIGHTS");
+            if (blueSide < 0) blueSide = FreeLane(f);
+            if (blueSide < 0) return new("BLUE · PICK REL W / S / E");
+            int side = (north + blueSide) & 7;
+            var point = Wall(side, blueSide == 4 ? 0 : blueSide == 2 ? 8 : -8);
+            bool around = Vector2.Dot(f.Here - Centre, point - Centre) < Edge * 9;
+            return new(around ? "BLUE · AROUND KNIGHTS" : "BLUE · EDGE", point, leapTowers[side], "THEN TOWER", MarkerOnly: around);
+        }
+
+        void IdentifyKnights(Frame f)
+        {
+            if (severs > 0) return;
+            if (drk < 0 && f.Npc(0x3130) is { } knight && !Inside(knight.Pos, 8) && (Oct(knight.Pos) & 1) != 0)
+                drk = Oct(knight.Pos);
+            // Janlenoux always dashes north, Adelphel south. They start at +/-5 on the E-W line.
+            if (turn != 0) return;
+            foreach (var a in f.Actors)
+            {
+                if (a.Base is not (0x3158 or 0x3139) || MathF.Abs(a.Pos.Y - 100) > 1 || MathF.Abs(MathF.Abs(a.Pos.X - 100) - 5) > 1) continue;
+                turn = (a.Pos.X < 100) == (a.Base == 0x3158) ? 1 : -1;
+                break;
+            }
+        }
+
+        int SwordSide(Frame f)
+        {
+            if (swords[0] == f.Me) return 0;
+            if (swords[1] == f.Me) return 1;
+            uint partner = f.Seats[f.Index ^ 1];
+            if (partner != 0 && swords[0] == partner) return 1;
+            if (partner != 0 && swords[1] == partner) return 0;
+            if (swords[0] == 0 || swords[1] == 0) return -1;
+            if (partner == 0 && (f.Seat(swords[0]) < 0 || f.Seat(swords[1]) < 0)) return -1;
+            return f.First ? 0 : 1;
+        }
+
+        Cue? Sever(Frame f)
+        {
+            if (swords[0] == 0 && swords[1] == 0 && gaze == 0) return null;
+            if (drk < 0 || turn == 0) IdentifyKnights(f);
+            int group = SwordSide(f);
+            bool avoid = !looked && gaze != 0;
+            if (group < 0 || drk < 0) return avoid ? new("LOOK AWAY · EYE + KING", Due: gaze) : null;
+            if (turn == 0) return new(avoid ? "LOOK AWAY · EYE + KING" : group == 0 ? "AWAY FROM DRK" : "BEHIND DRK", Due: gaze);
+            int axis = (drk + (group == 0 ? 4 : 0)) & 7;
+            // Towards N/S the third pair of flares clears the next notch. Towards E/W it is
+            // the fifth pair. The latter start is the narrow gap midway between adjacent orbs.
+            bool early = ((axis + turn) & 2) == 0;
+            var start = Wall(axis, turn * (early ? 14 : 11.25f));
+            var next = Wall(axis, turn * 33.75f);
+            if (orbClear || flares.Count >= (early ? 6 : 10)) return new(turn > 0 ? "CW · STACK" : "CCW · STACK", next, Arrival: .4f);
+            string text = group == 0 ? "STACK 1 · WAIT FOR ORB" : "STACK 2 · WAIT FOR ORB";
+            if (avoid)
+            {
+                text = "LOOK AWAY · EYE + KING";
+                if (eye >= 0 && king is { } boss && !Inside(boss, 10))
+                {
+                    var a = Vector2.Normalize(start - Clock(eye, 40));
+                    var b = Vector2.Normalize(start - boss);
+                    if ((a + b).LengthSquared() > .7f) text = Faces[Oct(Centre + a + b)];
+                }
+            }
+            return new(text, start, next, turn > 0 ? "THEN CW" : "THEN CCW", avoid ? gaze : 0, .35f);
+        }
+
+        static int DefaultQuadrant(int seat) => seat switch { 0 or 6 => 0, 3 or 5 => 1, 1 or 7 => 2, _ => 3 };
+
+        void ResolveRole(Frame f)
+        {
+            if (quadrant >= 0) return;
+            int marked = 0;
+            foreach (uint id in prey)
+            {
+                int seat = id == f.Me ? f.Index : f.Seat(id);
+                if (seat < 0) continue;
+                if (seat < 4) { quadrant = DefaultQuadrant(f.Index); return; }
+                marked |= 1 << DefaultQuadrant(seat);
+            }
+            if (marked == 0) return;
+            markedRole = true;
+            int q = DefaultQuadrant(f.Index);
+            bool mine = (marked & (1 << q)) != 0;
+            if (mine && (q & 1) == 0) { quadrant = q; return; }
+            if (BitOperations.PopCount((uint)marked) != 2) return;
+            if (!mine && (q & 1) == 1) quadrant = q;
+            else
+            {
+                // Both melees marked: swap within light parties. One marked: swap with the
+                // unmarked ranged, even when they belong to different light parties.
+                if (marked == 10) quadrant = 3 - q;
+                else if (mine) quadrant = (marked & 1) == 0 ? 0 : 2;
+                else quadrant = (marked & 2) != 0 ? 1 : 3;
+            }
+        }
+
+        static int TowerIndex(Vector2 point)
+        {
+            if (Inside(point, 7)) return Oct(point) / 2 + 12;
+            var v = point - Centre;
+            int q = ((int)MathF.Round(MathF.Atan2(v.X, -v.Y) / (MathF.PI / 2))) & 3;
+            float x = Vector2.Dot(v, Clock((q * 2 + 2) & 7, 1) - Centre);
+            return q * 3 + (MathF.Abs(x) < 4 ? 0 : x > 0 ? 1 : 2);
+        }
+
+        int Outer(int q)
+        {
+            int i = 3 * q;
+            if ((q & 1) == 0)
+                for (int s = 0; s < 3; s++)
+                    if (first[i + s] != null && first[3 * (q ^ 2) + s] != null) return i + s;
+            for (int s = 0; s < 3; s++) if (first[i + s] != null) return i + s;
+            return -1;
+        }
+
+        int Inner(int mine)
+        {
+            // Award adjacent clockwise towers first, then continue clockwise past claimed ones.
+            int waiting = 0, free = 0;
+            for (int q = 0; q < 4; q++)
+            {
+                int count = 0;
+                for (int j = 0; j < 3; j++) if (first[3 * q + j] != null) ++count;
+                if (count == 1) waiting |= 1 << q;
+                if (first[12 + q] != null) free |= 1 << q;
+            }
+            for (int step = 0; step < 4; step++)
+                for (int q = 0; q < 4; q++)
+                {
+                    int dest = (q + step) & 3;
+                    if ((waiting & (1 << q)) == 0 || (free & (1 << dest)) == 0) continue;
+                    if (q == mine) return 12 + dest;
+                    waiting &= ~(1 << q);
+                    free &= ~(1 << dest);
+                }
+            return -1;
+        }
+
+        void PickTower()
+        {
+            if (firstCount != 8 || quadrant < 0 || picked >= 0) return;
+            int priority = Outer(quadrant);
+            if (priority < 0) return;
+            if (markedRole) { picked = priority; return; }
+            for (int i = 3 * quadrant; i < 3 * quadrant + 3; i++)
+                if (i != priority && first[i] != null) { picked = i; return; }
+            picked = Inner(quadrant);
+        }
+
+        void ReadSignal(Frame f)
+        {
+            // At N/S an unmarked partner yields to a prey player's explicit pre-position.
+            // Only a lean towards a real side tower, before stacking for ice, is a call.
+            if (signalled || markedRole || picked is < 0 or >= 12 || (quadrant & 1) != 0) return;
+            var rightAxis = Clock((quadrant * 2 + 2) & 7, 1) - Centre;
+            foreach (uint id in prey)
+            {
+                if (f.At(id) is not { } pos || Oct(pos) != quadrant * 2 || Inside(pos, 9)) continue;
+                float x = Vector2.Dot(pos - Centre, rightAxis);
+                if (MathF.Abs(x) < 2) continue;
+                int called = 3 * quadrant + (x > 0 ? 1 : 2);
+                if (first[called] == null) continue;
+                signalled = true;
+                if (picked == called) picked = Outer(quadrant);
+                return;
+            }
+        }
+
+        Cue? Ice(Frame f)
+        {
+            ResolveRole(f);
+            if (quadrant < 0) return part == Part.Ice ? new("CHECK PREY · PAIR UP") : new("TAKE TOWER");
+            PickTower();
+            if (part == Part.Ice) ReadSignal(f);
+            var tower = picked >= 0 ? first[picked] : null;
+            if (part == Part.First) return new(picked >= 12 ? "INNER TOWER" : picked < 0 ? "TAKE TOWER" : "OUTER TOWER", tower, Due: firstDue);
+            return new("ICE · PAIR", Clock(2 * quadrant, 11.25f), tower, picked >= 12 ? "THEN INNER" : picked < 0 ? "" : "THEN OUTER", iceDue);
+        }
+
+        void StartRun(Frame f)
+        {
+            ResolveRole(f);
+            if (quadrant < 0) return;
+            PickTower();
+            // Take a single snapshot at the soak. A communicated tower change can put us on
+            // the inside instead of the wall; it must never change our second tower's direction.
+            inner = picked >= 12;
+            foreach (var p in first)
+                if (p is { } tower && Vector2.DistanceSquared(f.Here, tower) <= 9) { inner = Inside(tower, 7); break; }
+            if (!prey.Contains(f.Me)) return;
+            int other = Outer(quadrant ^ 2);
+            Vector2? opposite = other < 0 ? null : first[other];
+            foreach (uint id in prey)
+                if (id != f.Me && f.At(id) is { } pos && !Inside(pos, 14)) opposite = pos;
+            Vector2? from = !Inside(f.Here, 14) ? f.Here : picked >= 0 ? first[picked] : null;
+            if (from is not { } a || opposite is not { } b) return;
+            a -= Centre;
+            b -= Centre;
+            float angle = MathF.Atan2(a.X * b.Y - a.Y * b.X, Vector2.Dot(a, b)) / Degree;
+            gap = (int)MathF.Round((angle < 0 ? 360 + angle : angle) / 30);
+        }
+
+        Cue Run(Frame f)
+        {
+            bool meteor = prey.Contains(f.Me);
+            int dir = (2 * quadrant + (meteor ? 4 : markedRole ? 0 : 1)) & 7;
+            var end = quadrant < 0 ? null : second[dir];
+            if (part == Part.Land) return new("SOAK TOWER", end, Due: secondDue);
+            if (inner && !meteor)
+            {
+                Vector2? launch = end is { } target ? target - 16 * Vector2.Normalize(target - Centre) : null;
+                return new("RIDE KNOCKBACK", launch, end, "LAND HERE", push, .22f);
+            }
+            if (!markedRole && picked < 0 && !meteor) return new("CHECK KB · TOWER", end, Due: push, MarkerOnly: true);
+            bool immune = push != 0 || drops >= 4;
+            if (meteor && drops < 7)
+            {
+                string route = gap switch
+                {
+                    4 => immune ? "KB IMMUNE · STUTTER CW" : "CW · STUTTER STEPS",
+                    5 => immune ? "KB IMMUNE · WEAVE CW" : "CW · WEAVE GAPS",
+                    _ => immune ? "KB IMMUNE · RUN CW" : "RUN CW · DROP 7"
+                };
+                return new(route, end, Due: push, MarkerOnly: true);
+            }
+            bool arc = end is { } p && Segment(Centre, f.Here, p) < 18;
+            return new(immune ? "KB IMMUNE · TOWER" : "FOLLOW EDGE · TOWER", end, Due: push, MarkerOnly: arc);
+        }
+
+        public Cue? Read(Frame f)
+        {
+            if (f.T > expires) return null;
+            switch (part)
+            {
+                case Part.Bait: return new("BAIT SOUTH", opener + new Vector2(0, 4), Due: mercy);
+                case Part.Side: return new("DODGE CONES", opener + new Vector2(f.Slot == Dps.M2 ? -5 : 5, 2));
+                case Part.Cleaves: return new("BEHIND KING", opener + new Vector2(0, 4));
+                case Part.Lightning: case Part.Rings: case Part.Dodge: return Strength(f);
+                case Part.Leaps: case Part.Soak: return Leaps(f);
+                case Part.Swords: return Sever(f);
+                case Part.Middle: return new("IN · TRUE NORTH", Centre);
+                case Part.Ice: case Part.First: return Ice(f);
+                case Part.Run: case Part.Land: return Run(f);
+                case Part.Swing when cuts == 0: return new("BEHIND KING", back, flank, right ? "THEN RIGHT" : "THEN LEFT", swing + 3800);
+                case Part.Swing when cuts < 3: return new(right ? "DODGE RIGHT" : "DODGE LEFT", flank, Due: swing + 5800);
+                default: return null;
+            }
+        }
+    }
+
+    // UltiStrats 442165647202561: claim by preposition; arrows override the claim.
+    internal sealed class Nidhogg : IMechanic
+    {
+        private enum Lane { Unknown, West, South, East }
+        private static readonly int[] FlexOrder = { 1, 3, 2 };
+        private readonly Dictionary<uint, int> numbers = new();
+        private readonly Dictionary<uint, uint> symbols = new();
+        private readonly Vector2?[] towers = new Vector2?[4];
+        private readonly Vector2?[] corners = new Vector2?[4]; // NE, SE, SW, NW
+        private readonly int[] poles = new int[4];
+        private readonly uint[] drakes = new uint[4];
+        private Lane claim;
+        private int number, wave, combo, eyes, wheels, soaked, aimed, fired;
+        private uint symbol, firstWheel, tetherDrake;
+        private long jumpDue, stackDue, wheelDue, towerDue, lastJump, lastEye, lastEvent;
+        private bool enumerating, resolved, collapsed, finished, preparing;
+        private Vector2? lance;
+        private long lanceDue;
+
+        public void Event(in Signal e, Frame f)
+        {
+            if (e.Kind == Kind.Icon && e.Id is >= 319 and <= 321 || e.Kind == Kind.Gain && e.Id is >= 3004 and <= 3006)
+            {
+                int n = (int)e.Id - (e.Kind == Kind.Icon ? 318 : 3003);
+                numbers[e.Target] = n;
+                if (e.Target == f.Me && number != n)
+                {
+                    number = n;
+                    claim = Lane.Unknown;
+                }
+            }
+            else if (e.Kind == Kind.Gain && e.Id is >= 2755 and <= 2757)
+            {
+                symbols[e.Target] = e.Id;
+                // Symbols normally arrive with 9/19/30 seconds left. Prefer the actual number.
+                if (e.Remaining > 0) numbers.TryAdd(e.Target, e.Remaining < 15 ? 1 : e.Remaining < 25 ? 2 : 3);
+                if (e.Target == f.Me)
+                {
+                    symbol = e.Id;
+                    if (number == 0) number = numbers.GetValueOrDefault(f.Me);
+                    if (e.Remaining > 0) jumpDue = e.T + (long)(e.Remaining * 1000);
+                }
+            }
+            else if (e.Kind == Kind.Cast && e.Id is 26386 or 26387)
+            {
+                int set = wave >= 2 ? 3 : 1;
+                if (combo == set) return;
+                combo = set;
+                firstWheel = e.Id == 26386 ? 26389u : 26390u;
+                wheels = 0;
+                stackDue = e.T + 7600;
+                wheelDue = stackDue + 3700;
+            }
+            else if (e.Kind == Kind.Hit && e.Id is >= 26382 and <= 26384)
+            {
+                // Three, two, three simultaneous drakes. The third jumps before Eye, not after it.
+                if (wave >= 3 || wave != 0 && e.T - lastJump < 5000) return;
+                lastJump = e.T;
+                ++wave;
+                Array.Clear(towers);
+                towerDue = 0;
+            }
+            else if (e.Kind == Kind.Hit && e.Id == 26388)
+            {
+                if (eyes != 0 && e.T - lastEye < 5000) return;
+                lastEye = e.T;
+                eyes = wave >= 2 ? 3 : 1;
+            }
+            else if (e.Kind == Kind.Hit && e.Id is 26389 or 26390)
+            {
+                if (combo == 0 || wheels >= 2 || (e.Id == firstWheel) != (wheels == 0)) return;
+                ++wheels;
+                wheelDue = e.T + 3100;
+            }
+            else if (e.Kind == Kind.Cast && e.Id == 26385 && e.Pos is Vector2 p)
+            {
+                var offset = p - Centre;
+                var lane = wave != 2 && offset.Y > MathF.Abs(offset.X) ? Lane.South : offset.X < 0 ? Lane.West : Lane.East;
+                towers[(int)lane] = p;
+                towerDue = e.T + 2500;
+            }
+            else if (e.Kind == Kind.Hit && e.Id == 26385) soaked = wave;
+            else if (e.Kind == Kind.Cast && e.Id == 26378)
+            {
+                if (resolved) collapsed = true;
+                else if (wave == soaked) aimed = wave;
+            }
+            else if (e.Kind == Kind.Hit && e.Id == 26378) fired = aimed;
+            else if (e.Kind == Kind.Cast && e.Id == 26380)
+            {
+                if (lanceDue != 0 && e.T <= lanceDue && lance != null) return;
+                lance = null;
+                if (e.Rotation is float rotation)
+                {
+                    var side = Rotate(Forward(rotation), MathF.PI / 2);
+                    lance = Centre + side * (Vector2.Dot(f.Here - Centre, side) < 0 ? -7 : 7);
+                }
+                lanceDue = e.T + 3500;
+            }
+            else if (e.Kind == Kind.Hit && e.Id == 26380)
+            {
+                lanceDue = 0;
+                preparing = !enumerating;
+            }
+            else if (e.Kind == Kind.Cast && e.Id is >= 26391 and <= 26394 && e.Pos is Vector2 corner)
+            {
+                enumerating = true;
+                preparing = false;
+                int index = corner.X > Centre.X ? (corner.Y < Centre.Y ? 0 : 1) : (corner.Y > Centre.Y ? 2 : 3);
+                corners[index] = corner;
+                poles[index] = (int)e.Id - 26390;
+                drakes[index] = e.Source;
+                towerDue = e.T + 5000;
+            }
+            else if (e.Kind == Kind.Hit && e.Id is >= 26391 and <= 26394) resolved = true;
+            else if (e.Kind == Kind.Link && e.Id == 84 && enumerating && e.Source != f.Npc(0x313D)?.Id) tetherDrake = e.Source;
+            else if (e.Kind == Kind.Hit && e.Id == 26396) finished = true;
+            else return;
+            lastEvent = e.T;
+        }
+
+        private Lane Assignment(Frame f)
+        {
+            if (symbol == 2756) return Lane.East;
+            if (symbol == 2757) return Lane.West;
+            if (symbol == 2755 && number != 2)
+            {
+                foreach (var (id, mark) in symbols)
+                    if (mark != 2755 && numbers.GetValueOrDefault(id) == number) return Lane.South;
+            }
+
+            // No priority on all-circle sets: remember the player's own declaration, not
+            // the party's later north stack. Allow a late claim while placing/soaking.
+            if (claim == Lane.Unknown && (wave == 0 && (symbol == 0 || number == 1 || combo == 0)
+                || wave == 1 && (number == 2 && wheels == 2 || number == 3 && eyes == 1)))
+            {
+                var v = f.Here - Centre;
+                if (number == 2)
+                {
+                    if (v.Y < -2 && MathF.Abs(v.X) >= 2) claim = v.X < 0 ? Lane.West : Lane.East;
+                }
+                else if (v.LengthSquared() >= 9)
+                {
+                    claim = Oct(f.Here) switch { 2 => Lane.East, 4 => Lane.South, 6 => Lane.West, _ => claim };
+                }
+            }
+            return symbol == 2755 ? claim : Lane.Unknown;
+        }
+
+        private static Vector2? Spot(Lane lane, bool north = false) => lane switch
+        {
+            // The two arrows transfer a tower 14y west/east when both face west.
+            Lane.East => Centre + new Vector2(north ? 7 : 8, north ? -8 : 0),
+            Lane.West => Centre + new Vector2(north ? -7 : -8, north ? -8 : 0),
+            Lane.South => Clock(4, 8),
+            _ => null
+        };
+
+        private Cue Drop(Lane lane)
+        {
+            string text = number switch
+            {
+                1 => symbol == 2755 ? "1 DROP" : "1 DROP • FACE WEST",
+                2 => symbol == 2755 ? "2 DROP" : "2 DROP • FACE WEST",
+                _ => symbol == 2755 ? "3 DROP" : "3 DROP • FACE WEST"
+            };
+            if (lane == Lane.Unknown)
+                return new(number == 2 ? "DROP AT CLAIM • NW / NE" : "DROP AT CLAIM • W / S / E", Due: jumpDue);
+            return new(text, Spot(lane, number == 2), Due: jumpDue);
+        }
+
+        // The next two jumps land NW/NE just after the first clones aim.
+        // Keep first-jump players in the southern gaps until the lines lock.
+        private static Vector2? FirstGap(Lane lane,float radius) => lane switch
+        {
+            Lane.East => Clock(3,radius),
+            Lane.West or Lane.South => Clock(5,radius),
+            _ => null
+        };
+
+        private Cue Wheels(Lane lane, bool taking)
+        {
+            bool outside = (firstWheel == 26389) == (wheels == 0);
+            float radius = outside ? 9.5f : 6.5f;
+            if (taking)
+            {
+                Vector2? to = towers[(int)lane] ?? Spot(lane);
+                if (to is Vector2 t)
+                {
+                    float r = Vector2.Distance(t, Centre);
+                    if (outside ? r < radius : r > radius) to = Centre + Vector2.Normalize(t - Centre) * radius;
+                }
+                return new(outside ? "OUT • TOWER" : "IN • TOWER", to, Due: wheels == 1 && towerDue > 0 ? Math.Min(towerDue, wheelDue) : wheelDue);
+            }
+            // Leave the tower lane for its soaker. Intercards are clear of both adjacent towers.
+            Vector2? dodge = number == 2 ? Clock(0, radius) : combo == 1 && number == 1 ? FirstGap(lane,radius) :
+                lane == Lane.Unknown ? null : Clock(lane == Lane.West ? 7 : lane == Lane.East ? 1 : 5, radius);
+            if (wheels == 1 && !outside) dodge = Centre;
+            return new(outside ? "OUT" : "IN", dodge, Due: wheelDue);
+        }
+
+        private Cue Soak(Lane lane)
+        {
+            Vector2? tower = towers[(int)lane] ?? Spot(lane, wave == 2);
+            if (soaked != wave) return new("SOAK TOWER", tower, Due: towerDue);
+            if (tower is not Vector2 p) return new("BAIT OUT");
+            var away = wave == 2 ? new Vector2(0, -1) : Vector2.Normalize(p - Centre);
+            return new("BAIT OUT", p + 1.8f * away);
+        }
+
+        private static int Home(Dps slot) => slot switch { Dps.R1 => 0, Dps.M2 => 1, Dps.R2 => 2, _ => 3 };
+
+        private static Cue Setup(Dps slot) => new("TOWER SETUP", Clock(2 * Home(slot) + 1, 10));
+
+        private Cue Enumeration(Frame f)
+        {
+            int home = Home(f.Slot), dest = home;
+            if (!resolved && corners[home] == null) return Setup(f.Slot);
+            if (f.Melee && poles[home] == 1)
+            {
+                // A missing clockwise cast cannot be treated as a two-pole tower.
+                foreach (int offset in FlexOrder)
+                {
+                    int candidate = (home + offset) % 4;
+                    if (poles[candidate] == 0) break;
+                    if (poles[candidate] > 2) { dest = candidate; break; }
+                }
+                if (dest == home) return new("FLEX • CW > CCW > ACROSS", Due: towerDue);
+            }
+            if (corners[dest] is not Vector2 tower) return new("FIND TOWER", Due: towerDue);
+            var outward = Vector2.Normalize(tower - Centre);
+            var side = Clock(dest < 2 ? 2 : 6, 9);
+            if (!resolved)
+                return new(dest == home ? "SOAK TOWER" : "FLEX TOWER", tower + outward * (f.Melee ? -3 : 0.9f), Due: towerDue);
+            if (!f.Melee && !collapsed && (tetherDrake == 0 || tetherDrake != drakes[dest]))
+                return new("BAIT OUT", tower + outward * 1.6f, side, "THEN SIDE");
+            return new("STACK SIDE", side);
+        }
+
+        public Cue? Read(Frame f)
+        {
+            if (lanceDue != 0 && f.T <= lanceDue + 1000)
+                return new("DODGE CLEAVE", lance, Due: lanceDue);
+            if (finished || f.T - lastEvent > 13000) return null;
+            if (preparing) return Setup(f.Slot);
+            if (enumerating) return Enumeration(f);
+            if (number == 0 || wave == 3 && aimed == 3 && fired == 3) return null;
+            var lane = Assignment(f);
+            if (wave == 0 && symbol == 0 && combo == 0)
+                return new(number switch { 1 => "1 CLAIM W / S / E", 2 => "2 CLAIM NW / NE", _ => "3 CLAIM W / S / E" });
+            if (wave == 0 && number == 1) return Drop(lane);
+            if (eyes == 0 && number != 1)
+                return new(number == 2 ? "2 STACK NORTH" : "3 STACK NORTH", Clock(0, 9), number == 3 ? Spot(lane) : null, number == 3 ? "THEN TOWER" : "", stackDue);
+
+            bool sideOne = number == 1 && lane is Lane.West or Lane.East;
+            if (wave <= 1)
+            {
+                if (combo == 1 && wheels < 2) return Wheels(lane, number == 3);
+                if (number == 2) return Drop(lane);
+                if (number == 3 && aimed < 1) return Soak(lane);
+                if (number == 1 && firstWheel == 26390 && aimed < 1)
+                    return new("CLEAR BAITS", FirstGap(lane,9.5f));
+                return new("CLEAR BAITS", Centre);
+            }
+            if (wave == 2 && sideOne && aimed < 2) return Soak(lane);
+            if (wave == 2 && number == 1 && lane == Lane.Unknown && aimed < 2)
+                return new("SIDE 1 SOAK • SOUTH 1 STACK");
+            if (number == 3 && wave == 2) return fired < 1 ? new("CLEAR BAITS", Centre) : Drop(lane);
+            if (number != 3 && eyes != 3) return new("STACK NORTH", Clock(0, 9), Due: combo == 3 ? stackDue : 0);
+            bool taking = number == 2 || number == 1 && lane == Lane.South;
+            if (combo == 3 && wheels < 2) return Wheels(lane, taking);
+            if (number == 1 && lane == Lane.Unknown && aimed < 3) return new("SOUTH 1 SOAK • BAIT OUT");
+            if (taking && aimed < 3) return Soak(lane);
+            return new("CLEAR BAITS", Centre);
+        }
+    }
+
+    // UltiStrats Eyes (Toolbox 613699253336171): DPS west; group 1 north, group 2 south.
+    internal sealed class Eyes : IMechanic
+    {
+        enum Stage { Buffs, Eye, Tethers, Pass, Dives, Done }
+        enum Swap { None, Give, Take, Box }
+        const uint Red = 2775, Blue = 2776;
+        const int DiveGap = 5100;
+        static readonly Vector2 Eye = new(90,100);
+        Stage stage;
+        bool friendship,devotion;
+        uint colour;
+        long buffsDue,expires,diveDue;
+
+        // A dive is a pair of simultaneous, separately targeted 26820 hits.
+        int wave;
+        uint firstVictim;
+        Vector2? firstPoint,corner;
+        bool paired,firstDiver;
+        bool? firstPriority;
+        Swap swap;
+
+        public void Event(in Signal e,Frame f)
+        {
+            if(stage==Stage.Done) return;
+            if(e.Source==f.Me)
+            {
+                if(e.Kind==Kind.Gain)
+                {
+                    if(e.Id==2748) friendship=true;
+                    if(e.Id==2749) devotion=true;
+                    if(e.Id is Red or Blue) Tether(e.Id,e.T);
+                }
+                if(e.Kind==Kind.Link && e.Id is 51 or 52) Tether(e.Id==52 ? Red : Blue,e.T);
+            }
+            if(e.Kind!=Kind.Hit && e.Kind!=Kind.Cast) return;
+            if(e.Id is 26813 or 26823 or 26402)
+            {
+                stage=Stage.Done;
+                return;
+            }
+            if(e.Id==26819 && wave==0)
+            {
+                BeginDives(f);
+                if(e.Kind==Kind.Hit) diveDue=e.T+800;
+                else if(diveDue==0) diveDue=e.T+3800;
+            }
+            if(e.Id==26814 && stage<=Stage.Tethers)
+            {
+                stage=Stage.Tethers;
+                expires=e.T+(e.Kind==Kind.Hit ? 27000 : 30000); // through the first dive
+            }
+            if(e.Kind!=Kind.Hit) return;
+            switch(e.Id)
+            {
+                case 29050 when buffsDue==0:
+                    buffsDue=e.T+3000;
+                    expires=e.T+20000;
+                    break;
+                case 26821: friendship=true; break;
+                case 26822: devotion=true; break;
+                case 26810 when stage<=Stage.Eye:
+                    stage=Stage.Eye;
+                    expires=e.T+10000;
+                    break;
+                case 26817 or 26818 when stage<Stage.Pass:
+                    // The eastern pair can finish first. Only release on the west orb.
+                    if((e.Pos ?? f.At(e.Source)) is { } p ? p.X<Centre.X :
+                        e.Id==26817 && (e.Has(f.Me) || f.Seats[4]!=0 && e.Has(f.Seats[4]) || f.Seats[5]!=0 && e.Has(f.Seats[5])))
+                        stage=Stage.Pass;
+                    break;
+                case 26815 or 26816 when stage<Stage.Dives:
+                    if(!f.Melee && ((e.Pos ?? f.At(e.Source)) is { } q ? OwnBlue(q,f.First) :
+                        e.Id==26815 && e.Has(f.Me))) BeginDives(f);
+                    break;
+                case 26820: Dive(e,f); break;
+            }
+        }
+
+        void Tether(uint status,long now)
+        {
+            colour=status;
+            if(stage<Stage.Tethers)
+            {
+                stage=Stage.Tethers;
+                expires=now+27000;
+            }
+            if(swap==Swap.Give && status==Blue)
+            {
+                corner=null;
+                swap=Swap.None;
+            }
+            else if(swap==Swap.Take && status==Red) swap=Swap.Box;
+        }
+
+        static bool OwnBlue(Vector2 p,bool north) => p.X<Centre.X && (north ? p.Y<Centre.Y : p.Y>Centre.Y);
+        static Vector2 Box(Frame f) => Eye+new Vector2(-5,f.First ? -5 : 5);
+
+        void BeginDives(Frame f)
+        {
+            if(stage==Stage.Dives) return;
+            stage=Stage.Dives;
+            if(!f.Melee)
+            {
+                corner=Box(f);
+                swap=Swap.Box;
+            }
+        }
+
+        // NW -> SW -> SE -> NE. Freeze both target positions at impact; the first
+        // divers' order, not their light parties, determines the third swap.
+        static int Rank(Vector2 p) => p.X<Eye.X ? (p.Y<Eye.Y ? 0 : 1) : (p.Y<Eye.Y ? 3 : 2);
+
+        void Dive(in Signal e,Frame f)
+        {
+            BeginDives(f);
+            if(wave==0 || e.T>=diveDue-DiveGap/2)
+            {
+                wave+=diveDue==0 ? 1 : 1+Math.Max(0,(int)((e.T-diveDue+DiveGap/2)/DiveGap));
+                diveDue=e.T+DiveGap;
+                firstVictim=0;
+                paired=false;
+            }
+            uint id=e.Target!=0 ? e.Target : e.Targets is { Length: 1 } hits ? hits[0] : 0;
+            if(id==0 || paired || id==firstVictim) return;
+            Vector2? point=id==f.Me ? corner : f.At(id);
+            if(wave<4 && id==f.Me)
+            {
+                swap=Swap.Give;
+                if(wave==1) firstDiver=true;
+            }
+            if(firstVictim==0)
+            {
+                firstVictim=id;
+                firstPoint=point;
+                return;
+            }
+            paired=true;
+            if(wave>=4)
+            {
+                stage=Stage.Done;
+                return;
+            }
+            bool? firstIsNW=null;
+            if(firstPoint is { } a && point is { } b && Rank(a)!=Rank(b)) firstIsNW=Rank(a)<Rank(b);
+            if(wave==1 && firstDiver) firstPriority=firstVictim==f.Me ? firstIsNW : !firstIsNW;
+            if((wave==2 && f.Melee) || (wave==3 && firstDiver))
+            {
+                bool? priority=wave==2 ? f.First : firstPriority;
+                corner=priority==null || firstIsNW==null ? null : priority==firstIsNW ? firstPoint : point;
+                swap=Swap.Take;
+            }
+        }
+
+        public Cue? Read(Frame f)
+        {
+            if(stage==Stage.Done) return null;
+            if(expires==0) expires=f.T+27000;
+            if(f.T>(diveDue!=0 ? diveDue+DiveGap/2 : expires)) return null;
+            if(colour==0)
+            {
+                if(f.Has(f.Me,Red)) Tether(Red,f.T);
+                else if(f.Has(f.Me,Blue)) Tether(Blue,f.T);
+            }
+            if(stage==Stage.Buffs)
+            {
+                friendship|=f.Has(f.Me,2748);
+                devotion|=f.Has(f.Me,2749);
+                if(!friendship || !devotion) return new("BUFFS / 1",Clock(4,10),Due:buffsDue,Arrival:1.5f);
+                stage=Stage.Eye;
+            }
+            int side=f.First ? -1 : 1;
+            if(stage==Stage.Eye || (stage==Stage.Tethers && colour==0))
+            {
+                var start=Eye+(f.Melee ? new Vector2(4.5f,side*2) : new Vector2(6,side*5));
+                return new(stage==Stage.Eye ? "BLUE EYE" : f.Melee ? "BLUE EYE / WANT RED" : "BLUE EYE / WANT BLUE",start);
+            }
+            if(stage==Stage.Tethers && colour!=(f.Melee ? Red : Blue))
+                return new(f.Melee ? "SWAP / GET RED" : "SWAP / GET BLUE",Centre,Arrival:.4f);
+
+            var pass=Eye+new Vector2(0,4*side);
+            if(stage==Stage.Pass && f.Melee && colour==Blue) BeginDives(f);
+            if(stage==Stage.Dives)
+            {
+                if(swap==Swap.Give) return new("HOLD / PASS RED",Later:Eye,After:"ON BLUE",Due:diveDue);
+                if(swap==Swap.Take)
+                {
+                    bool? priority=wave==2 ? f.First : firstPriority;
+                    string text=corner!=null || priority==null ? "SWAP / TAKE RED" :
+                        priority==true ? "TAKE RED / NW CCW" : "TAKE RED / NE CW";
+                    return new(text,corner,Due:diveDue,Arrival:.4f);
+                }
+                return swap==Swap.Box ? new("DIVE / BOX",corner,Due:diveDue) : new("STACK / BLUE EYE",Eye,Due:diveDue);
+            }
+            if(stage==Stage.Tethers && !f.Melee) return new("WAIT / BLUE TETHER",pass);
+            if(stage==Stage.Pass && colour!=(f.Melee ? Blue : Red))
+                return new(f.Melee ? "PASS RED" : "TAKE RED",pass,Arrival:.4f);
+
+            // The orbs grow at different times. Use the full-size hitbox, not a
+            // guessed delay from Hatebound, to send the player inside the orb.
+            foreach(var orb in f.Actors)
+            {
+                if(orb.Dead || (f.Melee ? orb.Base!=0x3140 || orb.Pos.X>=Centre.X :
+                    orb.Base!=0x313F || !OwnBlue(orb.Pos,f.First))) continue;
+                if(orb.Radius>1.501f)
+                    return new(f.Melee ? "POP YELLOW" : "POP BLUE",orb.Pos,f.Melee ? pass : Box(f),f.Melee ? "PASS RED" : "BOX");
+                if(orb.Radius>0)
+                    return new(f.Melee ? "WAIT / YELLOW" : "WAIT / BLUE",f.Melee ? orb.Pos+new Vector2(3.5f,0) : pass);
+                return new(f.Melee ? "YELLOW ON GROWTH" : "BLUE ON 2ND GROWTH",orb.Pos,MarkerOnly:true);
+            }
+            return new(f.Melee ? "WEST YELLOW ON GROWTH" : f.First ? "NW BLUE ON 2ND GROWTH" : "SW BLUE ON 2ND GROWTH");
+        }
+    }
+
+    internal sealed class Dark : IMechanic
+    {
+        // UltiStrats Wrath 143466228734561, Dooms North & Anchor 655564591965561.
+        private enum Step { Start, Wrath, Twisters, Baits, Break, Conga, Spread, Dodge, Shapes, Knocked, Meteors, Done, Spare }
+        private Step step;
+        private long expires, due;
+        private Vector2? diveNorth, knightOrigin, warrior, quakeNorth, eye, thordan;
+        private readonly Dictionary<uint,uint> pierces = new();
+        private readonly HashSet<uint> thunder = new(), dooms = new();
+        private readonly Dictionary<uint,Vector2> baitStart = new(), line = new();
+        private readonly Dictionary<uint,uint> icons = new();
+        private readonly List<Vector2> cleanses = new(4);
+        private readonly List<(Vector2 Point, float Radius, long End)> hazards = new(9);
+        private uint blue, green, mine, partner;
+        private int liquids, eruptions, ring;
+        private bool greenLocked, liquidBait, flareBait, dimensionHit, thunderHit, cleansed, sawMeteors, usedLB;
+        private long lastLiquid, lastFlare, lastShape, doomDue;
+        private static readonly int[] FixedLine = { 2, 6, 4, 0, 1, 5, 7, 3 };
+        private static readonly int[] EastLine = { 0, 1, 4, 5, 6, 7, 2, 3 };
+        private static readonly string[] Facing = { "FACE N", "FACE NE", "FACE E", "FACE SE", "FACE S", "FACE SW", "FACE W", "FACE NW" };
+
+        private void Enter(Step next, long end, long timer = 0)
+        {
+            if (step > next) return;
+            if (step == next) { expires = Math.Max(expires,end); return; }
+            step = next;
+            expires = end;
+            due = timer;
+        }
+
+        private static Vector2 Right(Vector2 north) => new(-north.Y, north.X);
+        private static Vector2? Axis(Vector2? point) => point is { } p && Vector2.DistanceSquared(p,Centre) > 25
+            ? Clock(Oct(p),1) - Centre : null;
+        private static Vector2 Arc(Vector2 north, float degrees, float radius) => Centre + Rotate(north,degrees * (MathF.PI / 180)) * radius;
+
+        public void Event(in Signal e, Frame f)
+        {
+            long t = e.T;
+            if (e.Kind is Kind.Cast or Kind.Hit)
+            {
+                switch (e.Id)
+                {
+                    case 27526 or 27527 when step == Step.Start: expires = t + 24000; break;
+                    case 27529: Enter(Step.Wrath,t + 19000); break;
+                    case 27538 or 27540: Enter(Step.Conga,t + 16000); break;
+                    case 25542: Enter(step < Step.Conga ? Step.Break : Step.Done,t); break;
+                    case 26215: Enter(Step.Spare,t + 6500); break;
+                }
+            }
+            if (e.Kind==Kind.Gain && e.Id==2976) Enter(Step.Conga,t+16000);
+            if (step < Step.Break) WrathEvent(e,f);
+            else if (step >= Step.Conga && step < Step.Done) DeathEvent(e,f);
+        }
+
+        private void WrathEvent(in Signal e, Frame f)
+        {
+            long t = e.T;
+            switch (e.Kind,e.Id)
+            {
+                case (Kind.Icon,14):
+                    blue = e.Target;
+                    Enter(Step.Wrath,t + 9000);
+                    if (due == 0 && step == Step.Wrath) due = t + 6400;
+                    break;
+                case (Kind.Link,5):
+                    Enter(Step.Wrath,t + 9000);
+                    pierces[e.Source] = e.Target;
+                    if (e.Target == f.Me)
+                    {
+                        if (mine != e.Source) knightOrigin = null;
+                        mine = e.Source;
+                        knightOrigin ??= e.Pos ?? f.At(mine);
+                    }
+                    break;
+                case (Kind.Cast,27531):
+                    Enter(Step.Wrath,t + 9000);
+                    if (step != Step.Wrath) break;
+                    diveNorth = Axis(e.Pos ?? f.At(e.Source)) ?? diveNorth;
+                    due = t + 6000;
+                    break;
+                case (Kind.Timeline,0x1E43) when e.Base == 0x313A:
+                    if ((e.Pos ?? f.At(e.Source)) is { } war && Axis(war) != null) warrior = war;
+                    break;
+                case (Kind.Hit,27535):
+                    if (e.Targets != null) foreach (var id in e.Targets) if (id != 0) thunder.Add(id);
+                    if (e.Has(f.Me)) thunder.Add(f.Me);
+                    if (f.Seat(e.Target) >= 0) thunder.Add(e.Target);
+                    break;
+                case (Kind.Gain,2833): thunder.Add(e.Target); break;
+                case (Kind.Icon,20): green = e.Target; break;
+                case (Kind.Unlink,_) when pierces.ContainsKey(e.Source):
+                case (Kind.Hit,27530 or 27531 or 29346):
+                    Enter(Step.Twisters,t + 8500,t + 5400);
+                    break;
+                case (Kind.Cast,25546):
+                    Enter(Step.Twisters,t + 5500);
+                    if (step == Step.Twisters) due = t + 3300;
+                    break;
+                case (Kind.Hit,25546 or 25547):
+                    StartBaits(f,t);
+                    break;
+                case (Kind.Cast,27533 or 27534):
+                    greenLocked = true;
+                    StartBaits(f,t);
+                    break;
+                case (Kind.Cast,25573) when e.Pos is { } flare && (eruptions == 0 || t - lastFlare > 700):
+                    StartBaits(f,t);
+                    if (++eruptions == 1) flareBait = IsBait(f,flare);
+                    hazards.Add((flare,8,t + 4000));
+                    lastFlare = t;
+                    break;
+                case (Kind.Hit,27537) when e.Pos is { } pool && (liquids == 0 || t - lastLiquid > 600):
+                    StartBaits(f,t);
+                    if (++liquids == 1) liquidBait = IsBait(f,pool);
+                    hazards.Add((pool,6,t + 10000));
+                    lastLiquid = t;
+                    break;
+                case (Kind.Cast,25306):
+                    StartBaits(f,t);
+                    if ((e.Pos ?? f.At(e.Source)) is { } origin && Axis(origin) != null) warrior = origin;
+                    due = t + 5000;
+                    expires = Math.Max(expires,due + 1000);
+                    break;
+                case (Kind.Hit,25306): dimensionHit = true; break;
+                case (Kind.Hit,27536): thunderHit = true; break;
+            }
+        }
+
+        private void StartBaits(Frame f, long t)
+        {
+            if (step >= Step.Baits) return;
+            Enter(Step.Baits,t + 10500);
+            foreach (var (id,p) in f.Players) baitStart[id] = p;
+            baitStart[f.Me] = f.Here;
+        }
+
+        // Ground effects target locations, not necessarily the actor in the packet. Compare
+        // both the snapshot at proteans and current positions; don't assign a tied drop.
+        private bool IsBait(Frame f, Vector2 drop)
+        {
+            float local = Math.Min(Vector2.DistanceSquared(f.Here,drop),Vector2.DistanceSquared(baitStart[f.Me],drop));
+            if (local > 16) return false;
+            foreach (var (id,p) in baitStart)
+                if (id != f.Me && (Vector2.DistanceSquared(p,drop) <= local ||
+                    f.At(id) is { } now && Vector2.DistanceSquared(now,drop) <= local)) return false;
+            return true;
+        }
+
+        private Cue? Wrath(Frame f)
+        {
+            if (step == Step.Start) return new("NORTH • BEHIND THORDAN",Clock(0,4));
+            if (step == Step.Wrath && blue == 0 && pierces.Count == 0 && due == 0) return new("WRATH • MID",Centre);
+            if (step >= Step.Twisters)
+            {
+                warrior ??= f.Npc(0x313A) is { } war && Axis(war.Pos) != null ? war.Pos : null;
+                if (step == Step.Baits) return Baits(f);
+                if (green == f.Me)
+                    return new("GREEN • WALL BEHIND MAGE",Axis(warrior) is { } w ? Centre - 19.3f * w : null,Due:due);
+            }
+            if (step == Step.Wrath) diveNorth ??= Axis(f.Npc(0x3166)?.Pos);
+            if (diveNorth is not { } n) return new(step == Step.Twisters ? "MOVE • TWISTER" : "FIND WHITE DRAGON",Due:due);
+            if (mine != 0) knightOrigin ??= f.At(mine);
+            int tetherSide = knightOrigin is { } knight ? -Math.Sign(Vector2.Dot(knight - Centre,Right(n))) : 0;
+            bool party = mine == 0 && blue != f.Me && blue != 0 && pierces.Count == 2;
+            if (step == Step.Wrath)
+            {
+                if (blue == f.Me) return new("BLUE • NW",Arc(n,-60,19.3f),Due:due,Arrival:.45f);
+                if (mine != 0) return new("CROSS TETHER",tetherSide == 0 ? null : Arc(n,180 - 30 * tetherSide,19.3f),Due:due,Arrival:.45f);
+                if (!party) return new("CHECK TETHER / BLUE",Due:due);
+                int rank = EastRank(f,false);
+                return new("RIGHT WALL • SPREAD",rank < 0 ? null : Arc(n,60 + rank * 15,19.2f),Due:due);
+            }
+
+            // Both tethers rotate west; don't move for thunder until cleaves snapshot.
+            Vector2? spread = null;
+            if (blue == f.Me) spread = Arc(n,-57,15);
+            else if (mine != 0 && tetherSide != 0) spread = Arc(n,tetherSide > 0 ? -127 : -90,15);
+            else if (party && EastRank(f,true) is var lane && lane >= 0)
+                spread = Arc(n,green == 0 ? 54 + lane * 18 : 48 + lane * 28,14);
+            return new(thunder.Contains(f.Me) ? "TWISTER • SPREAD / THUNDER NEXT" : "TWISTER • SPREAD",spread,Due:due);
+        }
+
+        // The right wall is a free spread. Space the remaining five, then four,
+        // in tank / melee / ranged / healer order, never by who happens to move first.
+        private int EastRank(Frame f, bool cleaves)
+        {
+            int rank = 0;
+            foreach (var i in EastLine)
+            {
+                if (i == f.Index) return rank;
+                uint id = f.Seats[i];
+                if (f.Seat(id) != i) return -1;
+                if (id != blue && (!cleaves || id != green) && !pierces.ContainsValue(id)) ++rank;
+            }
+            return -1;
+        }
+
+        private Cue? Baits(Frame f)
+        {
+            bool lightning = thunder.Contains(f.Me);
+            if (dimensionHit && (!lightning || thunderHit)) return null;
+            if (warrior is not { } war || Axis(war) is not { } n) return new(lightning ? "THUNDER • BEHIND WAR" : "BAIT AWAY FROM WAR");
+            if (green == f.Me && !greenLocked && due == 0) return new("HOLD GREEN • WALL",Centre - 19.3f * n);
+            Vector2 stack = war - 3.5f * n;
+            // The second debuff or the WAR cast can arrive after the proteans. Split
+            // using the cleave snapshot, never the two players' paths to the donut.
+            int lightningSide = 0;
+            if (lightning && thunder.Count == 2)
+                foreach (var id in thunder)
+                    if (id != f.Me && baitStart.TryGetValue(id,out var other))
+                        lightningSide = Math.Sign(Vector2.Dot(baitStart[f.Me] - other,Right(n)));
+            if (lightning && lightningSide == 0) return new("THUNDER • SPLIT BEHIND WAR",Due:due);
+            Vector2 end = lightning ? war + 3.3f * n + lightningSide * 3.4f * Right(n) : stack;
+            if (liquidBait && liquids < 5) return new($"LIQUID {liquids}/5 • LOOP OFF WAR",end,Due:due,MarkerOnly:true);
+            if (flareBait && eruptions < 4) return new($"FLARE {eruptions}/4 • LOOP OFF WAR",end,Due:due,MarkerOnly:true);
+            if (!lightning && (mine != 0 || blue == f.Me || green == f.Me ? eruptions == 0 : liquids == 0) && due == 0)
+                return new("WATCH BAIT • KEEP OFF WAR",stack,MarkerOnly:true);
+            foreach (var h in hazards)
+                if (h.End > f.T && Segment(h.Point,f.Here,end) <= h.Radius)
+                    return new(lightning ? "DODGE TO THUNDER" : "DODGE TO STACK",end,Due:due,MarkerOnly:true);
+            foreach (var a in f.Actors)
+                if (a.Base == 0x1EB684 && Segment(a.Pos,f.Here,end) <= 6)
+                    return new(lightning ? "DODGE TO THUNDER" : "DODGE TO STACK",end,Due:due,MarkerOnly:true);
+            return new(lightning ? "THUNDER • BEHIND WAR" : "STACK • INSIDE WAR",end,Due:due);
+        }
+
+        private void DeathEvent(in Signal e, Frame f)
+        {
+            long t = e.T;
+            switch (e.Kind,e.Id)
+            {
+                case (Kind.Timeline,0x1E43) when e.Base == 0x315D: quakeNorth = Axis(e.Pos ?? f.At(e.Source)) ?? quakeNorth; break;
+                case (Kind.Map,<= 7) when e.Param == 1 && e.Target == 2: eye = Clock((int)e.Id,40); break;
+                case (Kind.Hit,27540):
+                    SnapshotLine(f,t);
+                    if (e.Targets != null) foreach (var id in e.Targets) if (f.Seat(id) >= 0 || line.ContainsKey(id)) dooms.Add(id);
+                    if (f.Seat(e.Target) >= 0 || line.ContainsKey(e.Target)) dooms.Add(e.Target);
+                    break;
+                case (Kind.Gain,2976):
+                    SnapshotLine(f,t);
+                    dooms.Add(e.Target);
+                    if (e.Target == f.Me && e.Remaining > 0) doomDue = t + (long)(e.Remaining * 1000);
+                    break;
+                case (Kind.Lose,2976) when e.Target == f.Me: cleansed = true; break;
+                case (Kind.Cast,25557 or 25558): quakeNorth = Axis(e.Pos) ?? quakeNorth; break;
+                case (Kind.Cast,27531 or 27539) when step == Step.Spread: due = t + 6000; break;
+                case (Kind.Hit,25558): quakeNorth ??= Axis(e.Pos); break;
+                case (Kind.Hit,25559 or 25560 or 25561 or 25562 or 25549 or 27531 or 27539):
+                    int wave = e.Id is >= 25559 and <= 25562 ? (int)e.Id - 25557 : 2;
+                    Enter(Step.Dodge,t + 11500);
+                    if (step != Step.Dodge || wave <= ring) break;
+                    ring = wave;
+                    due = t + 1900;
+                    if (wave >= 4) Enter(Step.Shapes,t + 12500);
+                    break;
+                case (Kind.Cast,27542) when e.Pos is { } p:
+                    if (!cleanses.Contains(p)) cleanses.Add(p);
+                    break;
+                case (Kind.Icon,>= 281 and <= 284):
+                    Enter(Step.Shapes,t + 7500);
+                    if (icons.TryAdd(e.Target,e.Id)) lastShape = t;
+                    break;
+                case (Kind.Link,9):
+                    if (e.Source == f.Me) partner = e.Target;
+                    if (e.Target == f.Me) partner = e.Source;
+                    break;
+                case (Kind.Cast,25552):
+                    Enter(Step.Shapes,t + 7500);
+                    if ((e.Pos ?? f.At(e.Source)) is { } boss && Axis(boss) != null) thordan = boss;
+                    break;
+                case (Kind.Cast,25308):
+                    Enter(Step.Shapes,t + 6500);
+                    if (step == Step.Shapes) due = t + 4000;
+                    break;
+                case (Kind.Hit,25308): Enter(Step.Knocked,t + 5500); break;
+                case (Kind.Hit,25311 or 27543): Enter(Step.Meteors,t + 21000); break;
+                case (Kind.Cast or Kind.Hit,204): usedLB = true; break;
+                case (Kind.Hit,27544): Enter(Step.Done,t); break;
+            }
+        }
+
+        private void SnapshotLine(Frame f, long t)
+        {
+            if (step != Step.Conga) return;
+            Enter(Step.Spread,t + 13000,t + 10100);
+            if (f.C.FixedConga) return;
+            // Live conga uses actual party positions, not the configured job order.
+            foreach (var (id,pos) in f.Players) line[id] = pos;
+            line[f.Me] = f.Here;
+        }
+
+        private int Rank(Frame f, uint who, Vector2 north)
+        {
+            if (who == 0 || dooms.Count != 4) return -1;
+            bool doom = dooms.Contains(who);
+            int rank = 0;
+            if (f.C.FixedConga)
+            {
+                foreach (var i in FixedLine)
+                {
+                    uint id = f.Seats[i];
+                    if (f.Seat(id) != i) return -1;
+                    if (id == who) return rank;
+                    if (dooms.Contains(id) == doom) ++rank;
+                }
+                return -1;
+            }
+            if (!line.TryGetValue(who,out var pos)) return -1;
+            int peers = 0;
+            foreach (var (id,other) in line)
+            {
+                if (id == who || dooms.Contains(id) != doom) continue;
+                ++peers;
+                float delta = Vector2.Dot(other - pos,Right(north));
+                if (Math.Abs(delta) < .1f) return -1;
+                if (delta < 0) ++rank;
+            }
+            return peers == 3 ? rank : -1;
+        }
+
+        private Cue? Death(Frame f)
+        {
+            if (step == Step.Meteors && (cleansed || !dooms.Contains(f.Me) || doomDue <= f.T && !f.Has(f.Me,2976))) return Meteors(f);
+            if (step <= Step.Spread) quakeNorth ??= Axis(f.Npc(0x315D)?.Pos);
+            if (quakeNorth is not { } n) return new(step == Step.Conga ? "LINE UP • FACE WAR" : "FIND WAR • NEW NORTH");
+            var east = Right(n);
+            if (step == Step.Conga)
+                return new("LINE UP • FACE WAR",f.C.FixedConga ? Centre + east * ((Array.IndexOf(FixedLine,f.Index) - 3.5f) * 2.5f) : null);
+            bool doom = dooms.Contains(f.Me);
+            int rank = Rank(f,f.Me,n);
+            int side = rank < 2 ? -1 : 1;
+            bool outer = rank is 0 or 3;
+            Vector2 Place(float x, float y) => Centre + side * x * east + y * n;
+            if (step == Step.Spread || step == Step.Dodge)
+            {
+                if (rank < 0)
+                {
+                    if (step == Step.Dodge) return new(doom ? "TWISTER • IN TOWARD WAR" : "DODGE TWISTER + RINGS");
+                    return new(doom ? "DOOM • NORTH ROW" : dooms.Count == 4 ? "CLEAN • SOUTH ROW" : "CHECK DOOM",Due:due);
+                }
+                // Ring 2 + dives: dooms cross into the cleared ring; cleanses stay
+                // between 18 and 24y from Guerrique until the third impact.
+                Vector2 dodge = doom ? Place(7,outer ? 4 : 11) : outer ? Place(15,-8.5f) : Place(9,-10.5f);
+                if (step == Step.Spread)
+                {
+                    Vector2 spread = outer ? Place(doom ? 12 : 19.2f,0) : Place(12.1f,doom ? 15 : -15);
+                    return new(doom ? "DOOM • SPREAD" : "CLEAN • DROP PUDDLE",spread,dodge,"TWISTER",due,.45f);
+                }
+                if (ring < 3) return new("TWISTER • DODGE",dodge,Due:due);
+                if (!doom) return new("QUAKE • IN",Place(outer ? 6 : 3,0),Due:due);
+            }
+            return Chains(f,n,doom,rank);
+        }
+
+        private string Face(Frame f)
+        {
+            if (eye is not { } e) return "LOOK AWAY";
+            thordan ??= f.Npc(0x3143) is { } boss && Axis(boss.Pos) != null ? boss.Pos : null;
+            if (thordan is not { } b) return "LOOK AWAY";
+            Vector2 a = Vector2.Normalize(e - Centre), c = Vector2.Normalize(b - Centre);
+            Vector2 away = -a - c;
+            // Opposite gazes: turn perpendicular. Otherwise split the blind side.
+            if (away.LengthSquared() < .01f) away = Right(a);
+            return Facing[Oct(Centre + away)];
+        }
+
+        private Cue Chains(Frame f, Vector2 n, bool doom, int rank)
+        {
+            var east = Right(n);
+            bool outer = rank is 0 or 3;
+            int side = rank < 2 ? -1 : 1;
+            uint shape = icons.GetValueOrDefault(f.Me,icons.GetValueOrDefault(partner));
+            bool launching = step == Step.Shapes && due != 0;
+            if (shape == 0 && step < Step.Knocked && !(launching && doom))
+            {
+                if (!doom && icons.Count == 6 && !icons.ContainsValue(284) && f.T - lastShape > 500)
+                    return new("UNMARKED • N OR S / " + Face(f),Due:due);
+                if (rank < 0) return new(doom ? "ANCHOR YOUR CLEANSE" : "WAIT NORTH • CHECK SHAPE");
+                if (!doom) return new("WAIT NORTH • ADJUST",Centre + n * 3.5f + east * ((rank - 1.5f) * 2.8f));
+                if (outer) return new("BAIT CIRCLE",Centre + side * 6.5f * east);
+                return new("ANCHOR",Centre + Vector2.Normalize(side * east - n) * 2.7f,Arrival:.25f);
+            }
+            if (step >= Step.Knocked)
+            {
+                if (!doom || cleansed) return new("OUT • BREAK CHAIN / SPREAD");
+                if (rank < 0) return new("CLEANSE IN WHITE",Due:doomDue);
+                var expected = Centre + Vector2.Normalize(side * east - (outer ? 0 : 1) * n) * 19;
+                Vector2? pool = null;
+                float best = 49;
+                void Consider(Vector2 p)
+                {
+                    float d = Vector2.DistanceSquared(expected,p);
+                    if (d < best) { best = d; pool = p; }
+                }
+                foreach (var a in f.Actors) if (a.Base == 0x1EB685) Consider(a.Pos);
+                if (pool == null) foreach (var p in cleanses) Consider(p);
+                return new("CLEANSE IN WHITE",pool,Due:doomDue,Arrival:1.2f);
+            }
+            Vector2? dir = null;
+            if (doom && rank >= 0) dir = side * east - (outer ? 0 : 1) * n;
+            if (!doom && shape != 0)
+            {
+                uint match = partner;
+                if (match == 0)
+                    foreach (var (id,icon) in icons)
+                        if (id != f.Me && icon == shape) { match = id; break; }
+                int other = Rank(f,match,n);
+                if (shape == 284 && rank >= 0 && other >= 0) dir = rank < other ? n : -n;
+                if (shape is 282 or 283 && dooms.Contains(match) && other is 1 or 2)
+                    dir = n + (other == 1 ? east : -east);
+            }
+            string label = doom ? "ANCHOR" : shape == 284 ? "X • N/S" : "OPPOSITE MATCH";
+            if (dir is not { } v) return new(label + " / " + Face(f),Due:due);
+            Vector2 unit = Vector2.Normalize(v);
+            return new(label + " / " + Face(f),Centre + 2.7f * unit,Centre + 18.7f * unit,"KB",due,.22f);
+        }
+
+        private Cue? Meteors(Frame f)
+        {
+            Vector2? north = null;
+            bool active = false;
+            foreach (var a in f.Actors)
+            {
+                if (a.Base != 0x3660 || !a.Targetable || a.Dead) continue;
+                active = true;
+                if (Oct(a.Pos) == 0) north = a.Pos;
+            }
+            if (!active) return sawMeteors ? null : new("MID • METEORS",Centre);
+            sawMeteors = true;
+            if (f.Slot == f.C.Caster && f.Job is 25 or 27 or 35 or 42 && !usedLB && north != null)
+                return new("AIM LB2 • NORTH THREE",north,MarkerOnly:true);
+            return new("KILL REMAINING METEORS");
+        }
+
+        public Cue? Read(Frame f)
+        {
+            if (f.T >= expires) return null;
+            if (step == Step.Spare) return new("STOP DPS • SPARE THORDAN");
+            if (step < Step.Break) return Wrath(f);
+            return step >= Step.Conga && step < Step.Done ? Death(f) : null;
+        }
+    }
+
+    internal sealed class Dragons : IMechanic
+    {
+        // UltiStrats Double Dragons (Toolbox 426762112878561), fixed WB2 diagram.
+        // The arena here is a square: the J and Touchdown use its edges, not a 20y circle.
+        enum Part { Triangle, Spread, Afah1, Middle1, Wings1, Pass1, Wroth, Pass2, Afah2, Middle2, Wings2, Pass3, Fixed, Dive, North, Pass4, Done }
+        const uint Nid=0x3144, Hrae=0x3145, Orb=0x33B6;
+        Part part;
+        long since,triangleSeen,breathDue,stackDue,wingDue;
+        uint wing,vow,initial;
+        long vowDue;
+        Vector2? vowOut;
+        readonly Dictionary<uint,uint> links=new();
+        int nidDive,iceDive,startCol,startRow;
+        bool? hotTail;
+        int drops,waves,flameMark;
+        long lastDrop,lastWave,firstDropDue,flameDue;
+        readonly HashSet<uint> spreads=new(),pairs=new();
+        uint element;
+        long changeDue,diveDue,pyretic;
+
+        void Advance(Part next,long t)
+        {
+            if (part>=next) return;
+            if (part<=Part.Wroth && next>Part.Wroth) hotTail=null;
+            part=next;
+            since=t;
+            vowOut=null;
+            if (next==Part.Afah2) stackDue=0;
+            if (next==Part.Fixed) breathDue=0;
+        }
+
+        static int DiveColumn(Vector2? p)
+            => p is Vector2 v && MathF.Abs(v.Y-100)>20 && MathF.Abs(v.X-100) is >5 and <16 ? Math.Sign(v.X-100) : 0;
+
+        void Pass(long t)
+        {
+            var next=part switch
+            {
+                Part.Pass1=>Part.Wroth, Part.Pass2=>Part.Afah2, Part.Pass3=>Part.Fixed, Part.Pass4=>Part.Done, _=>part
+            };
+            if (next==part) return;
+            vow=0;
+            vowDue=t+34000;
+            Advance(next,t);
+        }
+
+        public void Event(in Signal e,Frame f)
+        {
+            var t=e.T;
+            var id=e.Id;
+            if (e.Kind==Kind.Link && part==Part.Triangle && id is 194 or 195 or 196)
+            {
+                // 196 is a short tether of either colour. The dragon endpoint still identifies it.
+                uint boss=id==194 ? Nid : id==195 ? Hrae : 0;
+                foreach (var a in f.Actors)
+                    if (a.Id==e.Target && a.Base is Nid or Hrae) { boss=a.Base; break; }
+                if (boss!=0) links[e.Source]=boss;
+                return;
+            }
+            if (e.Kind==Kind.Gain)
+            {
+                long expiry=e.Remaining>0 ? t+(long)(1000*e.Remaining) : 0;
+                switch (id)
+                {
+                    case 2896:
+                        // Pass effects originate on a helper, not on the recipient. A new status
+                        // may arrive before the action effect; never advance twice for that pass.
+                        if (vow!=0 && vow!=e.Target) Pass(t);
+                        if (part<=Part.Afah1 && initial==0) initial=e.Target;
+                        if (part==Part.Spread) Advance(Part.Afah1,t);
+                        vow=e.Target;
+                        if (expiry!=0) vowDue=expiry;
+                        break;
+                    case 2758 or 2759 when part<=Part.Wroth:
+                        Advance(Part.Wroth,t);
+                        (id==2758 ? spreads : pairs).Add(e.Target);
+                        if (expiry!=0) flameDue=expiry;
+                        break;
+                    case 2898 or 2899 when e.Target==f.Me && part is Part.Fixed or Part.Dive:
+                        Advance(Part.Dive,t);
+                        element=id;
+                        changeDue=expiry;
+                        break;
+                    case 960 when e.Target==f.Me:
+                        pyretic=expiry!=0 ? expiry : t+30000;
+                        break;
+                }
+                return;
+            }
+            if (e.Kind==Kind.Lose && e.Target==f.Me)
+            {
+                if (id==960) pyretic=0;
+                if (id==2898 && part==Part.Dive && element==2898) changeDue=t;
+                return;
+            }
+            if (e.Kind==Kind.Cast)
+            {
+                switch (id)
+                {
+                    case >=27954 and <=27957 or 27960:
+                        if (part>=Part.Wroth) Advance(Part.Fixed,t);
+                        if (breathDue==0) breathDue=t+(id==27960 ? 7000 : 6300);
+                        break;
+                    case 27969 or 27971:
+                        Advance(part>=Part.Wroth ? Part.Afah2 : Part.Afah1,t);
+                        if (stackDue==0) stackDue=t+8000;
+                        break;
+                    case 27939 or 27940 or 27942 or 27943:
+                        var second=part>=Part.Wroth;
+                        if (part==(second ? Part.Wings2 : Part.Wings1)) break;
+                        Advance(second ? Part.Wings2 : Part.Wings1,t);
+                        wing=id;
+                        wingDue=t+7500;
+                        break;
+                    case 27966 when part<=Part.Wings1:
+                        int column=DiveColumn(e.Pos);
+                        if (column!=0) nidDive=column;
+                        break;
+                    case 27973:
+                        Advance(Part.Wroth,t);
+                        break;
+                    case 27974:
+                        Advance(Part.Wroth,t);
+                        if (firstDropDue==0) firstDropDue=t+8000;
+                        break;
+                    case 27967 when part==Part.Wroth:
+                        SetWrothSide(e.Pos);
+                        break;
+                    case 26409 when part==Part.Wroth:
+                        // Backup for late object creation: the first off-centre cast is wave 2.
+                        if (startRow==0 && e.Pos is Vector2 eye && MathF.Abs(eye.Y-100)>5 && drops<2)
+                            startRow=-Math.Sign(eye.Y-100);
+                        break;
+                    case >=27947 and <=27950:
+                        hotTail=id is 27949 or 27950;
+                        // Hot Wing/Tail starts after the fourth stack and second cross.
+                        if (part==Part.Wroth) { drops=4; waves=Math.Max(waves,2); }
+                        break;
+                    case 27966 or 27967 when part is Part.Fixed or Part.Dive:
+                        Advance(Part.Dive,t);
+                        int side=DiveColumn(e.Pos);
+                        if (side!=0) iceDive=id==27967 ? side : -side;
+                        if (diveDue==0) diveDue=t+5000;
+                        break;
+                }
+                return;
+            }
+            if (e.Kind!=Kind.Hit) return;
+            switch (id)
+            {
+                case 27958 or 27959 when part==Part.Triangle:
+                    Advance(Part.Spread,t);
+                    break;
+                case 27952 when part<=Part.Afah1:
+                    if (initial==0 && (e.Target==f.Me || f.Seat(e.Target)>=0)) initial=vow=e.Target;
+                    if (vowDue==0) vowDue=t+34000;
+                    Advance(Part.Afah1,t);
+                    break;
+                case 27953:
+                    Pass(t);
+                    break;
+                case 27970 or 27972:
+                    Advance(part>=Part.Wroth ? Part.Middle2 : Part.Middle1,t);
+                    break;
+                case 27966 when part==Part.Wings1:
+                    Advance(Part.Pass1,t);
+                    break;
+                case 27973:
+                    Advance(Part.Wroth,t);
+                    break;
+                case 27974 when part==Part.Wroth && drops==0:
+                    drops=1;
+                    lastDrop=t;
+                    break;
+                case 27975 when part==Part.Wroth && drops is >0 and <4 && t-lastDrop>900:
+                    ++drops;
+                    lastDrop=t;
+                    break;
+                case 26409 when part==Part.Wroth && (waves==0 || t-lastWave>1000):
+                    // Three Scarlet Prices per wave, often received as three separate effects.
+                    ++waves;
+                    lastWave=t;
+                    if (waves>=2) drops=4;
+                    break;
+                case 27947 or 27949 when part==Part.Wroth:
+                    hotTail=id==27949;
+                    drops=4;
+                    waves=3;
+                    break;
+                case 29739 or 29740 when part==Part.Wroth:
+                    Advance(Part.Pass2,t);
+                    break;
+                case 27948 or 27950 when part==Part.Wings2:
+                    Advance(Part.Pass3,t);
+                    break;
+                case 27958 or 27959 when part==Part.Fixed:
+                    Advance(Part.Dive,t);
+                    break;
+                case 27966 or 27967 when part==Part.Dive:
+                    if (element==0 || id==(element==2898 ? 27967u : 27966u)) Advance(Part.North,t);
+                    break;
+                case 28903:
+                    Advance(Part.Pass4,t);
+                    break;
+            }
+        }
+
+        public Cue? Read(Frame f)
+        {
+            if (pyretic>f.T || f.Has(f.Me,960)) return Stop();
+            if (part==Part.Triangle)
+            {
+                if (breathDue==0 && links.Count==0 && f.Npc(Nid) is not { Targetable:true }) return null;
+                if (triangleSeen==0) triangleSeen=f.T;
+                return f.T>(breathDue!=0 ? breathDue+2000 : triangleSeen+23000) ? null : Triangle(f);
+            }
+            long end=part switch
+            {
+                Part.Wroth=>Math.Max(since+34000,flameDue+1000),
+                Part.Pass2 or Part.Pass4=>Math.Max(since+6000,vowDue+1000),
+                _=>since+18000
+            };
+            if (f.T>end) return null;
+            switch (part)
+            {
+                case Part.Spread:
+                    return new("VOW • SPREAD",new Vector2(f.First ? 93 : 108,f.Melee ? 101 : 111),Due:since+7200);
+                case Part.Afah1 or Part.Afah2:
+                    return new(f.First ? "STACK • NORTH" : "STACK • SOUTH",Clock(f.First ? 0 : 4,5),Due:stackDue);
+                case Part.Middle1 or Part.Middle2:
+                    return new("WINGS • MIDDLE",Centre);
+                case Part.Wings1 or Part.Wings2:
+                    return Wings(f);
+                case Part.Pass1 or Part.Pass2 or Part.Pass3 or Part.Pass4:
+                    return Transfer(f);
+                case Part.Wroth:
+                    return Wroth(f);
+                case Part.Fixed:
+                    return new("WB2 • STATIC",FixedSpot(f.Slot),Due:breathDue,Arrival:.25f);
+                case Part.Dive:
+                    return Dive(f);
+                case Part.North:
+                    return new("TOUCHDOWN • NORTH WALL",NorthWall,Due:since+7000);
+                default:
+                    return null;
+            }
+        }
+
+        Cue Triangle(Frame f)
+        {
+            if (f.C.BreathAnchor is not (Dps.M1 or Dps.M2)) return new("WB1 • CHECK MELEE ANCHOR",Due:breathDue);
+            int anchor=4+(int)f.C.BreathAnchor;
+            uint Link(int seat)=>links.GetValueOrDefault(seat==f.Index ? f.Me : f.Seats[seat]);
+            uint Plant(int group)=>Link(group==0 ? anchor : group+1);
+            uint Flex(int group)=>Link(group==0 ? 9-anchor : group+5);
+            int home=f.Melee ? 0 : f.First ? 1 : 2;
+            int group=home;
+            uint mine=Link(f.Index);
+            if (mine!=0 && f.Index!=anchor && Plant(home)==mine)
+            {
+                for (int i=0;i<3;i++)
+                    if (i!=home && Plant(i)!=0 && Plant(i)!=mine && Plant(i)==Flex(i)) group=i;
+                if (group==home) return new("MATCH • SWAP WITH MATCH",Due:breathDue);
+            }
+            // Opposite corners of 1 stretch the melee pair; the outer pairs hug the donut.
+            var spot=group switch
+            {
+                1=>new Vector2(95,118.5f), 2=>new Vector2(105,118.5f),
+                _=>new Vector2(mine==Nid ? 100.9f : mine==Hrae ? 99.1f : 100,108.5f)
+            };
+            bool ready=f.Index==anchor || (mine!=0 && Plant(home)!=0);
+            return new(!ready ? "WB1 • START" : group==home ? "WB1 • PAIR" : "WB1 • SWAP",spot,Due:breathDue,Arrival:.35f);
+        }
+
+        // Explicit WB2 image, not the reversed group labels on the older summary sheet.
+        static Vector2 FixedSpot(Dps slot)=>slot switch
+        {
+            Dps.M1=>new(103.8f,89.7f), Dps.M2=>new(96.8f,110.1f),
+            Dps.R1=>new(107.2f,81.9f), _=>new(92.9f,118.1f)
+        };
+
+        Cue Wings(Frame f)
+        {
+            // Hraesvelgr faces west. Left wing hits south. Head up: party near (east).
+            int row=wing is 27939 or 27940 ? -1 : 1;
+            int side=wing is 27940 or 27943 ? 1 : -1;
+            string label=row<0 ? (side>0 ? "NORTH • NEAR" : "NORTH • FAR") : (side>0 ? "SOUTH • NEAR" : "SOUTH • FAR");
+            if (part==Part.Wings2)
+                return new(label,hotTail.HasValue ? Centre+new Vector2(side*18, row*(hotTail.Value ? 13.5f : 2)) : null,Due:wingDue);
+            if (nidDive==0) nidDive=DiveColumn(f.Npc(Nid)?.Pos);
+            return new(label,nidDive==0 ? null : Centre+new Vector2(-10.5f*nidDive+8.5f*side,6.5f*row),Due:wingDue);
+        }
+
+        static readonly Vector2 NorthWall=new(100,80);
+        Cue Transfer(Frame f)
+        {
+            bool giving=vow==f.Me || (vow==0 && f.Has(f.Me,2896));
+            bool taking=false;
+            Vector2 point=Centre;
+            if (part==Part.Pass3 && f.Melee && !giving)
+            {
+                if (!f.C.ValidVowMelee) return new("VOW • CHECK M1 / M2",Due:vowDue);
+                var priority=f.C.VowMelee;
+                uint primary=priority==f.Slot ? f.Me : f.Seats[4+(int)priority];
+                bool blocked=primary!=0 && (initial==primary || f.Has(primary,2897) || primary==vow);
+                if (!blocked && (initial==0 || primary==0) && initial!=f.Me)
+                    return new("VOW • FREE MELEE IN",Due:vowDue);
+                taking=!f.Has(f.Me,2897) && initial!=f.Me && ((f.Slot==priority)!=blocked);
+            }
+            if (part==Part.Pass4)
+            {
+                point=NorthWall;
+                // First-holder Atonement wears off before this pass, so the caster can take again.
+                taking=f.Slot==f.C.VowCaster;
+            }
+            if (part==Part.Pass2)
+            {
+                if (startRow==0) return new(giving ? "VOW • GIVE TO TANK" : "VOW • STAY CLEAR",Due:vowDue);
+                point.Y-=6*startRow;
+            }
+            if (giving || taking) return new(giving ? "VOW • GIVE" : "VOW • TAKE",point,Due:vowDue);
+            if (part==Part.Pass1 && vow==0) return new("VOW • HOLDER IN",Due:vowDue);
+            if (part==Part.Pass3)
+            {
+                var fixedSpot=FixedSpot(f.Slot);
+                return new("CLEAR MID • WB2",fixedSpot,Due:vowDue,Arrival:.25f,MarkerOnly:Segment(point,f.Here,fixedSpot)<5.5f);
+            }
+            if (part==Part.Pass4) return new("VOW • LEAVE WALL",new Vector2(100,96),Due:vowDue);
+            // Pick an exit once per pass. Don't send a player who is already clear
+            // back toward the handoff, or route through it after a side change.
+            var away=f.Here-point;
+            if (away.LengthSquared()>49 && (vowOut is not Vector2 exit || Vector2.DistanceSquared(exit,f.Here)>1))
+                return new("VOW • STAY CLEAR",Due:vowDue);
+            if (vowOut==null)
+            {
+                if (away.LengthSquared()<.01f) away=f.First ? -Vector2.UnitX : Vector2.UnitX;
+                vowOut=point+Vector2.Normalize(away)*8;
+            }
+            return new("VOW • OUT",vowOut,Due:vowDue,MarkerOnly:Vector2.Dot(away,vowOut.Value-point)<0);
+        }
+
+        void SetWrothSide(Vector2? p)
+        {
+            // West is preferred even for a middle dive; only a west dive forces downtime.
+            if (p is Vector2 v && MathF.Abs(v.Y-100)>20) startCol=v.X<95 ? 1 : -1;
+        }
+
+        Cue Wroth(Frame f)
+        {
+            // Only fresh Wroth signs enter the frame. Clearing the sign doesn't
+            // cancel the assignment; replacing it does.
+            int mark=f.Mark(f.Me);
+            if (mark!=0) flameMark=mark;
+            if (startCol==0) SetWrothSide(f.Npc(Hrae)?.Pos);
+            if (startRow==0 && drops==0)
+            {
+                int row=0;
+                foreach (var a in f.Actors)
+                {
+                    if (a.Base!=Orb || MathF.Abs(a.Pos.Y-100)<5) continue;
+                    int safe=-Math.Sign(a.Pos.Y-100);
+                    if (row!=0 && row!=safe) { row=0; break; } // Both corners already present: order unknown.
+                    row=safe;
+                }
+                startRow=row;
+            }
+            if (drops<4)
+            {
+                if (startCol==0) return new("WROTH • GROUP",drops==0 ? Centre : null);
+                if (startRow==0) return new("WROTH • SAFE WALL",drops==0 ? Centre+new Vector2(19.5f*startCol,0) : null,Due:firstDropDue);
+                // J: three drops along the edge, bend on the fourth, then run straight in.
+                Vector2 Drop(int n)=>Centre+new Vector2(startCol*(n switch { 0=>19.5f, 1=>13, 2=>6.5f, _=>2 }),startRow*(n==3 ? 10 : 15));
+                var to=Drop(drops);
+                var next=drops==3 ? Centre : Drop(drops+1);
+                return new(drops switch { 0=>"STACK 1 • SPRINT", 1=>"STACK 2", 2=>"STACK 3", _=>"STACK 4 • TURN" },
+                    to,next,drops==3 ? "IN" : "NEXT DROP",drops==0 ? firstDropDue : lastDrop+1600);
+            }
+            int lane=FlameLane(f);
+            Vector2? dest=null;
+            if (lane>=0 && hotTail.HasValue && (!hotTail.Value || startRow!=0))
+            {
+                // Attack 1..4 west to middle, Ignore inside east, Bind at the east wall.
+                float x=lane switch { 0=>80.5f, 1=>87.5f, 2=>94.5f, 3=>101.5f, 4=>110, _=>119 };
+                dest=new Vector2(x,hotTail.Value ? 100-startRow*15 : 100);
+            }
+            if (waves<3) return new("CROSSES • MIDDLE",Centre,dest,dest==null ? "" : lane<4 ? "SPREAD" : "PAIR");
+            if (dest!=null) return new(lane<4 ? "SPREAD" : lane==4 ? "PAIR • INNER" : "PAIR • WALL",dest,Due:flameDue);
+            string rowHint=hotTail==true ? "OUT" : hotTail==false ? "MID" : "";
+            string assignment=spreads.Contains(f.Me) ? "SPREAD WEST" : pairs.Contains(f.Me) || spreads.Count+pairs.Count==6 ? "PAIR EAST" : "CHECK FLAMES";
+            return new(rowHint.Length==0 ? assignment : rowHint+" • "+assignment,Due:flameDue);
+        }
+
+        int FlameLane(Frame f)
+        {
+            if (spreads.Count<4 || pairs.Count<2)
+            {
+                foreach (uint player in f.Seats)
+                {
+                    if (player==0) continue;
+                    if (f.Has(player,2758)) spreads.Add(player);
+                    else if (f.Has(player,2759)) pairs.Add(player);
+                }
+            }
+            bool spread=spreads.Contains(f.Me),pair=pairs.Contains(f.Me);
+            bool complete=spreads.Count==4 && pairs.Count==2;
+            if (flameMark is >=1 and <=4 && (spread || (!complete && !pair))) return flameMark-1;
+            if (!spread && flameMark is 9 or 10) return 4;
+            if (!spread && flameMark is 6 or 7) return 5;
+            if (!spread && !pair && !complete) return -1;
+            // Toolbox west-to-east priority MRHT, G1 before G2. DPS never need the
+            // support order. Rank stack and unmarked players independently to form pairs.
+            int rank=0;
+            for (int i=4;i<f.Index;i++)
+            {
+                uint id=f.Seats[i];
+                if (id==0 || f.Seat(id)!=i) return -1;
+                if ((spread && spreads.Count<4 || pair && pairs.Count<2) && !spreads.Contains(id) && !pairs.Contains(id)) return -1;
+                if (spread==spreads.Contains(id) && pair==pairs.Contains(id)) ++rank;
+            }
+            return spread ? rank : 4+rank;
+        }
+
+        static Cue Stop()=>new("STOP • ESC TWICE • NO ACTIONS");
+        Cue Dive(Frame f)
+        {
+            if (element==0) element=f.Has(f.Me,2898) ? 2898u : f.Has(f.Me,2899) ? 2899u : 0;
+            bool fire=element==2898;
+            if (fire && changeDue!=0 && changeDue-f.T<=1000) return Stop();
+            // A cast can refine the initial staging tell. Later actor movement
+            // (including the dragons crossing the arena) cannot rotate the lanes.
+            if (iceDive==0) iceDive=DiveColumn(f.Npc(Hrae)?.Pos);
+            if (iceDive==0) iceDive=-DiveColumn(f.Npc(Nid)?.Pos);
+            long due=changeDue!=0 ? changeDue : diveDue;
+            if (element==0 || iceDive==0)
+                return new(element==0 ? "NORTH • CHECK ELEMENT" : fire ? "NORTH • FIND HRAE" : "NORTH • FIND NID",new Vector2(100,87),Due:due);
+            var spot=new Vector2(100+(fire ? iceDive : -iceDive)*9,87);
+            if (fire && Vector2.DistanceSquared(f.Here,spot)<1) return Stop();
+            return new(fire ? "HRAE • THEN STOP" : "NID • BEHIND TANK",spot,Due:due);
+        }
+    }
+
+    internal sealed class King : IMechanic
+    {
+        private enum Edge { None, Exa, Akh, Giga, Afah }
+        private const int Fire = 0x12A, Ice = 0x12B;
+        private Edge edge;
+        private readonly Vector2?[] spots = new Vector2?[3];
+        private Vector2? back;
+        private int sword, akhs, hits, autos;
+        private long start, swordAt, lastHit, lastAuto, autoDue;
+        private bool swordDone, castFacing;
+
+        public void Event(in Signal e, Frame f)
+        {
+            if (e.Kind == Kind.Gain && e.Id == 2056 && e.Base == 0x3148 && e.Param is Fire or Ice)
+            {
+                sword = e.Param;
+                swordAt = e.T;
+                return;
+            }
+            if (e.Kind == Kind.Cast)
+            {
+                var next = e.Id switch
+                {
+                    28059 or 28060 => Edge.Exa,
+                    28051 or 29452 or 29453 or 29454 => Edge.Akh,
+                    28057 or 28058 or 28114 or 28115 => Edge.Giga,
+                    28206 or 29455 or 29456 or 29457 => Edge.Afah,
+                    _ => Edge.None
+                };
+                if (next == Edge.None) return;
+                if (edge != next || e.T - start > 30000)
+                {
+                    edge = next;
+                    if (next == Edge.Akh) ++akhs;
+                    start = e.T;
+                    hits = autos = 0;
+                    lastHit = lastAuto = autoDue = 0;
+                    swordDone = castFacing = false;
+                    if (start - swordAt > 2000) sword = 0;
+                    back = null;
+                    Array.Clear(spots, 0, spots.Length);
+                }
+                if (e.Id is 28059 or 28051 or 28057 or 28206)
+                {
+                    if (!castFacing && hits == 0 && e.Rotation is float angle)
+                    {
+                        back = -Forward(angle);
+                        castFacing = true;
+                    }
+                    else if (back == null && hits == 0 && f.Npc(0x3148) is { } king)
+                        back = -Forward(king.Rotation);
+                    return;
+                }
+                if (e.Pos is not Vector2 p || Vector2.DistanceSquared(p, Centre) < 1) return;
+                // Helper origins, not the order in which their casts arrive.
+                if (next == Edge.Exa)
+                {
+                    // Helpers can precede the boss cast. Keep all three origins so
+                    // the confirmed facing picks the rear, not a stale actor pose.
+                    for (int i = 0; i < spots.Length; ++i)
+                    {
+                        if (spots[i] is not Vector2 origin) { spots[i] = p; break; }
+                        if (Vector2.DistanceSquared(origin, p) < 1) break;
+                    }
+                }
+                else if (next == Edge.Giga)
+                    spots[e.Id == 28058 ? 0 : e.Id == 28114 ? 1 : 2] ??= p;
+                else
+                    spots[e.Id - (next == Edge.Akh ? 29452u : 29455u)] ??= p;
+                return;
+            }
+            if (e.Kind != Kind.Hit || edge == Edge.None) return;
+            switch (e.Id)
+            {
+                case 28049 or 28050:
+                    swordDone = true;
+                    break;
+                case 28060 when edge == Edge.Exa && hits == 0:
+                    Wave(e.T, 1);
+                    break;
+                case 28061 when edge == Edge.Exa && hits < 3 && e.T - lastHit > 1000:
+                    // Nine concurrent lines per pulse. Crossing back through mid is safe after #3.
+                    Wave(e.T, Math.Max(2, hits + 1));
+                    break;
+                case 29452 or 29453 or 29454 when edge == Edge.Akh && hits == 0:
+                    Wave(e.T, 1);
+                    break;
+                case 28054 or 28055 when edge == Edge.Akh && e.T - lastHit > 650:
+                    Wave(e.T, Math.Max(2, hits + 1));
+                    break;
+                case 28058 or 28114 or 28115 when edge == Edge.Giga:
+                    var n = e.Id == 28058 ? 1 : e.Id == 28114 ? 2 : 3;
+                    if (n > hits) Wave(e.T, n);
+                    break;
+                case 29455 or 29456 or 29457 when edge == Edge.Afah && hits == 0:
+                    Wave(e.T, 1);
+                    break;
+                case 28208 when edge == Edge.Afah && hits < 2:
+                    Wave(e.T, 2);
+                    break;
+                case 28062 when edge != Edge.Afah && autos < 2:
+                    // Trinity's visual precedes the damage. Do not exchange baits on the visual.
+                    autoDue = e.T + 1100;
+                    break;
+                case 28063 or 28064 or 28065 when edge != Edge.Afah && e.T - lastAuto > 2000:
+                    lastAuto = e.T;
+                    autoDue = e.T + 4000;
+                    ++autos;
+                    break;
+            }
+        }
+
+        private void Wave(long t, int wave)
+        {
+            hits = wave;
+            lastHit = t;
+        }
+
+        public Cue? Read(Frame f)
+        {
+            // The second Trinity after Giga lands about 31 seconds after cast start.
+            if (edge == Edge.None || f.T - start > 34000 || autos >= 2) return null;
+            if (edge == Edge.Afah) return Enrage(f);
+            if (autoDue != 0) return Trinity(f, autoDue);
+            return edge switch
+            {
+                Edge.Exa when hits < 3 => Exaflare(),
+                Edge.Exa => Trinity(f, lastHit + 4400),
+                Edge.Akh when f.JoinedLate || hits < 4 + akhs => Akh(f),
+                Edge.Akh => Trinity(f, lastHit + 6400),
+                Edge.Giga when hits < 3 => Giga(),
+                _ => Trinity(f, lastHit + 10100)
+            };
+        }
+
+        private Cue Exaflare()
+        {
+            if (back is not Vector2 rear)
+                return new(hits switch { 0 => Sword("REAR EXA"), 1 => "REAR EXA CENTER", _ => "STRAIGHT BACK" });
+            // Toolbox JP dodge. Stand beside the rear circle, then take its center and run straight back.
+            var dot = Centre + rear * 8;
+            foreach (var spot in spots)
+                if (spot is Vector2 p && Vector2.Dot(rear, Vector2.Normalize(p - Centre)) > .9f)
+                {
+                    dot = p;
+                    break;
+                }
+            var axis = Vector2.Normalize(dot - Centre);
+            var exit = Centre + axis * 14;
+            if (hits == 2) return new("STRAIGHT BACK", exit, Due: lastHit + 1900, Arrival: .45f);
+            if (hits == 1) return new("EXA CENTER", dot, exit, "THEN BACK", lastHit + 1900, .35f);
+            // Intersection of the in/out ring and a circle just outside the 6y telegraph.
+            var r = sword == Fire ? 9f : sword == Ice ? 7f : 8f;
+            var d = Vector2.Distance(dot, Centre);
+            var along = (r * r + d * d - 6.9f * 6.9f) / (2 * d);
+            var startPoint = Centre + along * axis + new Vector2(axis.Y, -axis.X) * MathF.Sqrt(r * r - along * along);
+            return new(Sword("EXA"), startPoint, dot, "THEN CENTER", start + 6900, .45f, sword == 0);
+        }
+
+        private string Sword(string move) => sword switch
+        {
+            Fire => move + " OUT",
+            Ice => move + " IN",
+            _ => move + " · CHECK SWORD"
+        };
+
+        private static Vector2? Radial(Vector2? p, float radius) =>
+            p is Vector2 v ? Centre + radius * Vector2.Normalize(v - Centre) : null;
+
+        private Vector2? Tower(bool left)
+        {
+            // The blue Akh tower identifies the rear even if the boss has already turned.
+            // The two party towers also define the same axis, independent of cast order.
+            var rear = back;
+            if (edge == Edge.Akh)
+            {
+                if (spots[2] is Vector2 tank) rear = Vector2.Normalize(tank - Centre);
+                else if (rear == null && spots[0] is Vector2 a && spots[1] is Vector2 c)
+                    rear = Vector2.Normalize(Centre - (a + c) * .5f);
+            }
+            if (rear is not Vector2 b) return null;
+            var side = new Vector2(-b.Y, b.X) * (left ? 1 : -1);
+            for (var i = 0; i < (edge == Edge.Akh ? 2 : 3); ++i)
+                if (spots[i] is Vector2 p && Vector2.Dot(side, p - Centre) > 4) return p;
+            return null;
+        }
+
+        private Vector2? AkhTower(Frame f)
+        {
+            // After a seek the first observed tower is not necessarily set one.
+            if (f.JoinedLate && akhs == 1 && !f.First) return null;
+            if (akhs == 1) return Tower(f.First);
+            // Party takes NW. If the tank faced south instead, Toolbox uses boss-left.
+            for (var i = 0; i < 2; ++i)
+                if (spots[i] is Vector2 p && p.X < Centre.X && p.Y < Centre.Y) return p;
+            return Tower(true);
+        }
+
+        private Cue Akh(Frame f)
+        {
+            var tower = AkhTower(f);
+            if (f.JoinedLate && akhs == 1 && !f.First)
+                return new(hits == 0 ? Sword("CHECK SET · 1 NE / 2–3 NW") : "STAY IN TOWER", Due: hits == 0 ? start + 6700 : 0);
+            var side = akhs == 1 ? (f.First ? "LEFT" : "RIGHT") : "PARTY";
+            if (hits == 0 || hits == 1 && !swordDone)
+                return new(Sword(side + " TOWER"), Radial(tower, sword == Fire ? 9.5f : sword == Ice ? 6.5f : 8),
+                    Due: start + 6700, MarkerOnly: sword == 0);
+            return new("STACK IN TOWER", Radial(tower, 6.5f));
+        }
+
+        private Cue Giga()
+        {
+            // Opposite each real epicenter. Ice leaves only a narrow strip inside the 8y hitbox.
+            var first = hits == 0;
+            var r = first ? (sword == Ice ? 7.55f : sword == Fire ? 10f : 8f) : 10f;
+            var to = Radial(spots[hits], -r);
+            var next = hits < 2 ? Radial(spots[hits + 1], -10) : null;
+            return new(first ? Sword("GIGA") : hits == 1 ? "GIGA 2" : "GIGA 3", to, next,
+                next.HasValue ? "THEN MOVE" : "", first ? start + 9000 : lastHit + 4000,
+                first && sword == Ice ? .25f : .65f, first && sword == 0);
+        }
+
+        private Cue Trinity(Frame f, long due)
+        {
+            var bait = edge == Edge.Exa && f.Melee || edge == Edge.Akh && !f.Melee;
+            var away = edge switch
+            {
+                Edge.Exa => Centre + back * 10,
+                Edge.Akh => Radial(AkhTower(f), 10),
+                _ => Radial(spots[2], -10)
+            };
+            if (bait && f.First == (autos == 0))
+                return new("BAIT CENTER", Centre, autos == 0 ? away : null, autos == 0 ? "THEN OUT" : "", due, .45f);
+            var next = bait && autos == 0;
+            return new("TRINITY OUT", away, next ? Centre : null, next ? "THEN BAIT" : "", due);
+        }
+
+        private Cue? Enrage(Frame f)
+        {
+            if (f.Melee) return new("BURN · SKIP TOWERS", Centre);
+            if (hits >= 2) return null;
+            var tower = Tower(f.First);
+            if (hits == 1) return new(f.First ? "SOAK LEFT" : "SOAK RIGHT", tower, Due: lastHit + 3200);
+            return new("WAIT OUTSIDE", Radial(tower, 2.5f), tower, "SOAK SECOND", start + 10700);
+        }
+    }
+
+    internal sealed class Mitigation
+    {
+        // NAUR DSR Mitty, columns I:N and job-specific Extras (O). Vault only lists tanks.
+        // https://docs.google.com/spreadsheets/d/1YJX933Fe6MeNv06QVQfRUI3oJVfCvm4OqOyLCSjcAJk/edit?gid=1960553822
+        enum Column { None,M1,M2,Phys,DoublePhys,Caster,DoubleCaster }
+        const uint Feint=7549,Addle=7560,Troubadour=7405,Tactician=16889,Samba=16012,Barrier=25857,Dismantle=2887;
+        static (Column Seat,uint Action) Assignment(Frame f) => (f.Slot,f.Job) switch {
+            (Dps.M1 or Dps.M2,20 or 22 or 30 or 34 or 39 or 41)=>(f.First?Column.M1:Column.M2,Feint),
+            (Dps.M1 or Dps.M2 or Dps.R2,25 or 27 or 35 or 42)=>(f.Melee?Column.DoubleCaster:Column.Caster,Addle),
+            (Dps.M1 or Dps.M2 or Dps.R1,23 or 31 or 38)=>(f.Melee?Column.DoublePhys:Column.Phys,
+                f.Job==23?Troubadour:f.Job==31?Tactician:Samba),
+            _=>default
+        };
+
+        // Slot and job are both required. A job extra can be due independently, even on
+        // the same cast as a role action. Recasts survive phase changes, windows do not.
+        readonly record struct Use(Phase Phase,Dps Slot,uint Job,uint Action,long At,long Until,uint Hit,uint Source,uint Boss);
+        Use role,extra;
+        long roleReady,extraReady;
+        long? dive,wrath,death,wroth,alternative;
+        (uint First,uint Second,uint Boss,int Tick) label;
+        string text="";
+
+        public void Event(in Signal e,Frame f)
+        {
+            if (e.Kind is not (Kind.Hit or Kind.Cast)) return;
+            var (seat,action)=Assignment(f);
+            if (seat==Column.None) return;
+            uint bonus=f.Job==35?Barrier:f.Job==31?Dismantle:0;
+            long t=e.T;
+            uint source=e.Source;
+            if (e.Kind==Kind.Hit) {
+                if (e.Id==role.Hit) role=default;
+                if (e.Id==extra.Hit) extra=default;
+                if (source==f.Me && source!=0) {
+                    // At 90 the level 88 ranged recast traits apply, but the level 98
+                    // extensions to Feint and Addle do not: 90s recast, 10s debuff.
+                    if (e.Id==action && t>=roleReady) { roleReady=t+90000; role=default; }
+                    if (bonus!=0 && e.Id==bonus && t>=extraReady) { extraReady=t+120000; extra=default; }
+                    return;
+                }
+            }
+
+            // Delays are from the packet, not pull time. Close at the actual hit or
+            // just before its expected snapshot. Paired actors can't move a deadline.
+            void Plan(uint skill,int press,int end,uint hit,uint boss=0)
+            {
+                if (skill==0) return;
+                ref var pending=ref (skill==action?ref role:ref extra);
+                if (pending.Phase==f.Phase && pending.Hit==hit && t<pending.Until) return;
+                pending=new(f.Phase,f.Slot,f.Job,skill,t+press,t+end,hit,source,boss);
+            }
+
+            switch (f.Phase,e.Kind,e.Id) {
+                // Dragon's Rage starts after the blue markers. Delay the 15s party
+                // buff until ~2s before stacks to reach the Quaga 12.9s later.
+                case (Phase.Thordan,Kind.Cast,25550):
+                    if (seat==Column.Phys) Plan(action,2800,4300,25550);
+                    if (bonus==Barrier) Plan(bonus,2500,4300,25550);
+                    break;
+                case (Phase.Thordan,Kind.Cast,25542):
+                    if (seat is Column.M1 or Column.M2 or Column.Caster)
+                        Plan(action,seat==Column.M2?3500:1800,5500,25542,0x313C);
+                    if (bonus==Dismantle) Plan(bonus,2500,5500,25542,0x313C);
+                    break;
+                case (Phase.Thordan,Kind.Cast,25552): // Sanctity gaze -> Sacred Severs
+                    if (seat==Column.DoublePhys) Plan(action,1800,4900,25571);
+                    break;
+                case (Phase.Thordan,Kind.Hit,25533): // Ultimate End visual, then 8.4s to damage
+                    if (seat is Column.M1 or Column.Caster) Plan(action,4500,7900,25534,0x313C);
+                    break;
+                case (Phase.Nidhogg,Kind.Hit,26376): // Final Chorus visual, 2.3s to damage
+                    if (seat==Column.Phys) Plan(action,0,2000,26377);
+                    if (bonus==Barrier) Plan(bonus,0,2000,26377);
+                    break;
+                case (Phase.Nidhogg,_,26381):
+                    dive=t+(e.Kind==Kind.Cast?5000:0);
+                    break;
+                case (Phase.Nidhogg,Kind.Cast,26386 or 26387):
+                    // Both Gnash/Lash orders can occur at either stack. Identify
+                    // the stack by its offset from Dive from Grace, not cast count.
+                    if (t-dive is >=0 and <6000 && seat==Column.DoublePhys) Plan(action,3500,7100,26388);
+                    if (t-dive is >=19000 and <28000) {
+                        if (seat is Column.M2 or Column.DoubleCaster) Plan(action,4000,7100,26388,0x313D);
+                        if (bonus==Dismantle) Plan(bonus,4000,7100,26388,0x313D);
+                    }
+                    break;
+                case (Phase.Nidhogg,Kind.Hit,>=26391 and <=26394): // enumerations -> Soul Tether in 7.1s
+                    if (seat is Column.M1 or Column.Caster) Plan(action,3500,6500,26396,0x313D);
+                    break;
+                case (Phase.Eyes,Kind.Hit,26821 or 26822): // ally buffs -> Resentment in 7.2s
+                    if (bonus==Barrier) Plan(bonus,3500,6600,26810);
+                    break;
+                case (Phase.Eyes,Kind.Hit,26814): // Hatebound -> yellow, then blue pops
+                    if (seat==Column.Phys) Plan(action,4000,6500,26817);
+                    break;
+                case (Phase.Eyes,Kind.Cast,26819):
+                    if (seat==Column.DoublePhys) Plan(action,1800,3400,26820);
+                    break;
+                case (Phase.Eyes,Kind.Cast,26813):
+                    if (seat==Column.M1) Plan(action,2200,5500,26813);
+                    break;
+                case (Phase.Rewind,Kind.Cast,25316):
+                    // Brightwing HMRT at ~15/20/25/30s; Pure of Heart at 35.5s.
+                    if (seat is Column.DoublePhys or Column.DoubleCaster) Plan(action,17000,19800,25316,0x313B);
+                    if (seat==Column.Phys) Plan(action,22500,24700,25316);
+                    if (seat is Column.M2 or Column.Caster) Plan(action,28500,35000,25316,0x313B);
+                    Plan(bonus,31500,35000,25316,0x313B);
+                    break;
+                case (Phase.Dark,_,27529):
+                    wrath=t;
+                    if (e.Kind==Kind.Cast && seat==Column.DoublePhys) Plan(action,5000,15000,27531);
+                    break;
+                case (Phase.Dark,Kind.Cast,25546): // walk to safety after proteans
+                    wrath=t;
+                    if (seat==Column.Phys) Plan(action,5000,10500,25306);
+                    break;
+                case (Phase.Dark,_,27538 or 27540 or 27543):
+                    death=t;
+                    break;
+                case (Phase.Dark,Kind.Cast,25548): // Death of the Heavens lightning spreads
+                    if (bonus==Barrier) Plan(bonus,2500,5300,25548);
+                    break;
+                case (Phase.Dark,Kind.Cast,25542):
+                    if (t-death is >=0 and <70000) {
+                        if (seat is Column.M2 or Column.Phys or Column.Caster) Plan(action,2200,5500,25542,0x3143);
+                    } else if (t-wrath is >=0 and <40000 && seat is Column.M1 or Column.DoubleCaster)
+                        Plan(action,1400,5500,25542,0x3143);
+                    break;
+                case (Phase.Dark,Kind.Cast,25543) when t-death is >=0 and <80000:
+                    if (seat==Column.M1) Plan(action,2800,3700,25543,0x3143); // second Heel, late
+                    break;
+                case (Phase.Dragons,Kind.Cast,>=27954 and <=27957): // both Wyrmsbreaths
+                    if (seat==Column.DoublePhys) Plan(action,3000,5900,27960);
+                    break;
+                case (Phase.Dragons,_,27973):
+                    wroth=t;
+                    break;
+                case (Phase.Dragons,Kind.Cast,27974): // Wroth Flames: Akh Morn on Nidhogg
+                    wroth=t;
+                    if (seat is Column.M2 or Column.Caster or Column.Phys)
+                        Plan(action,seat==Column.Phys?3000:4200,7500,27974,0x3144);
+                    Plan(bonus,5500,7500,27974,0x3144);
+                    break;
+                case (Phase.Dragons,Kind.Cast,27939 or 27940 or 27942 or 27943) when t-wroth is >=35000 and <60000:
+                    // The sheet allows the second caster either here or WB2; use the
+                    // explicitly targeted Hraesvelgr window alongside M1 on Wings 2.
+                    if (seat is Column.M1 or Column.DoubleCaster) Plan(action,4000,7000,e.Id,0x3145);
+                    break;
+                case (Phase.King,Kind.Hit,29156): // second bleed, then 15.8s to Alternative End
+                    alternative=t+15800;
+                    if (seat==Column.Phys) Plan(action,12500,15300,29752);
+                    if (bonus==Barrier) Plan(bonus,12500,15300,29752);
+                    break;
+                case (Phase.King,Kind.Hit,29752):
+                    alternative=t;
+                    break;
+                // Time from Alternative End identifies the set even after a lost cast.
+                // The *actual* 6s/8s cast anchors the press. Late 10s actions cover
+                // successive hits; Giga's three snapshots are ~9/13/17s from start.
+                case (Phase.King,Kind.Cast,28051):
+                    switch (t-alternative) {
+                        case >=28000 and <41000:
+                            if (seat is Column.M1 or Column.Caster || seat==Column.DoublePhys && f.Scholar==true)
+                                Plan(action,4500,5700,28051,0x3148);
+                            break;
+                        case >=107000 and <120000:
+                            if (seat==Column.Phys) Plan(action,3500,5700,28051);
+                            break;
+                        case >=187000 and <200000:
+                            if (seat is Column.M2 or Column.DoubleCaster) Plan(action,4600,5700,28051,0x3148);
+                            if (bonus==Dismantle) Plan(bonus,4600,5700,28051,0x3148);
+                            break;
+                    }
+                    break;
+                case (Phase.King,Kind.Cast,28057):
+                    switch (t-alternative) {
+                        case >=53000 and <66000:
+                            if (seat is Column.M2 or Column.DoubleCaster) Plan(action,6400,7800,28057,0x3148);
+                            if (seat==Column.DoublePhys && f.Scholar==false) Plan(action,3500,7800,28057);
+                            if (bonus==Dismantle) Plan(bonus,6400,7800,28057,0x3148);
+                            break;
+                        case >=132000 and <146000:
+                            if (seat is Column.M1 or Column.Caster) Plan(action,6400,7800,28057,0x3148);
+                            if (seat==Column.DoublePhys) Plan(action,3500,7800,28057);
+                            if (bonus==Barrier) Plan(bonus,7000,8100,28058);
+                            break;
+                    }
+                    break;
+            }
+        }
+
+        static bool Visible(Frame f,in Use u,long ready,out long at)
+        {
+            at=Math.Max(ready,u.At);
+            if (u.Action==0 || u.Phase!=f.Phase || u.Job!=f.Job || u.Slot!=f.Slot ||
+                f.T>=u.Until || at>=u.Until || at-f.T>8000) return false;
+            if (u.Action is Troubadour or Tactician or Samba)
+                return !f.Has(f.Me,1934) && !f.Has(f.Me,1951) && !f.Has(f.Me,1826);
+            if (u.Action==Barrier) return !f.Has(f.Me,2707);
+            uint target=u.Source;
+            if (u.Boss!=0 && f.Npc(u.Boss) is Actor actor) {
+                if (actor.Dead || !actor.Targetable) return false;
+                target=actor.Id;
+            }
+            return target==0 || !f.Has(target,u.Action==Feint?1195u:u.Action==Addle?1203u:860u);
+        }
+
+        static string Name(uint action) => action switch {
+            Feint=>"FEINT",Addle=>"ADDLE",Troubadour=>"TROUBADOUR",Tactician=>"TACTICIAN",
+            Samba=>"SHIELD SAMBA",Barrier=>"MAGICK BARRIER",Dismantle=>"DISMANTLE",_=>""
+        };
+
+        public string? Read(Frame f)
+        {
+            bool main=Visible(f,role,roleReady,out long at);
+            bool other=Visible(f,extra,extraReady,out long then);
+            if (!main && !other) return null;
+            bool first=main && (!other || at<=then);
+            var use=first?role:extra;
+            long left=(first?at:then)-f.T;
+            int tick=left<=0?0:f.C.Countdowns?(int)((left+99)/100):-1;
+            // Advertise both when the player must weave two skills together. Each
+            // leaves independently on the local action effect or its own deadline.
+            uint second=main && other && (Math.Abs(at-then)<=1500 || Math.Max(at,then)<=f.T)
+                ?(first?extra.Action:role.Action):0;
+            if (label!=(use.Action,second,use.Boss,tick)) {
+                label=(use.Action,second,use.Boss,tick);
+                string ability=Name(use.Action);
+                if (second!=0) ability+=" + "+Name(second);
+                if (use.Boss==0x3145) ability+=" HRAESVELGR";
+                if (use.Boss==0x3144 && (use.Action is Feint or Addle or Dismantle || second==Dismantle)) ability+=" NIDHOGG";
+                text=tick==0?$"{ability} NOW":tick<0?$"{ability} SOON":$"{ability} · {tick/10}.{tick%10}s";
+            }
+            return text;
+        }
+    }
+}

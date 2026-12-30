@@ -1,0 +1,14 @@
+Personal Splatoon guides — nativepapaya
+
+Unofficial, modified source versions, distributed under AGPL-3.0-only.
+Modified and published December 2026. See LICENSE for terms and warranty disclaimer.
+These scripts are not endorsed by or part of the official Splatoon repository.
+
+Dancing Mad and Futures Rewritten include adaptations of community Splatoon
+scripts by NightmareXIV, Garume, Poneglyph, mirage, redmoon, Smoothtalk and
+Errer. The Weapon’s Refrain and Dragonsong’s Reprise reuse parts of those
+personal guides. Original scripts: https://github.com/PunishXIV/Splatoon
+
+Futures Rewritten also adapts BossMod geometry by Andrew Gilewsky.
+The BSD-3-Clause copyright notice, conditions and disclaimer are retained
+in FRU_Personal.cs. See https://github.com/awgil/ffxiv_bossmod
