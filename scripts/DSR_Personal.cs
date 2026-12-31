@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Dragonsong's Reprise (Ultimate) · UltiStrats / NAUR personal DPS guide.
 // Splatoon integration based on this repository's UWU, FRU and DMU guides.
-// Read-only: no movement, targeting, ability use or placement of marks.
+// Optional gaze facing only. No movement, targeting, ability use or placement of marks.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -10,6 +10,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Game.Config;
 using ECommons;
 using ECommons.Configuration;
 using ECommons.CSExtensions;
@@ -36,7 +37,8 @@ public sealed class DSR_Personal : SplatoonScript
 {
     const uint Raid=968,Inn=179;
     public override HashSet<uint> ValidTerritories => [Raid,Inn];
-    public override Metadata Metadata => new(3,"Personal guides | DSR | UltiStrats + NAUR");
+    public override Metadata Metadata => new(4,"Personal guides | DSR | UltiStrats + NAUR");
+    const string LogTag="[DSR personal v4]";
     public enum Dps { M1,M2,R1,R2 }
     public enum LiveDps { Auto,M1,M2,R1,R2 }
     public sealed class Config
@@ -45,7 +47,7 @@ public sealed class DSR_Personal : SplatoonScript
         public Dps Slot=Dps.R2;
         public Dps Caster=Dps.R2,BreathAnchor=Dps.M1,VowMelee=Dps.M1,VowCaster=Dps.R2;
         internal bool ValidVowMelee => VowMelee is Dps.M1 or Dps.M2;
-        public bool FixedConga;
+        public bool FixedConga,AutoFaceGaze;
         public bool Distances=true,Countdowns=true,Previews=true,Mitigation=true,LogChanges=true;
     }
     Config C => Controller.GetConfig<Config>();
@@ -79,6 +81,11 @@ public sealed class DSR_Personal : SplatoonScript
         if (!c.ValidVowMelee) ImGui.TextUnformatted("Choose M1 or M2 to take Mortal Vow after the tanks.");
         ImGuiEx.EnumCombo("P6 Mortal Vow last",ref c.VowCaster);
         if (c.VowMelee==c.VowCaster) ImGui.TextUnformatted("Choose different players for the two passes.");
+        ImGui.Checkbox("Automatic gaze facing (P2 / P5)",ref c.AutoFaceGaze);
+        if (c.AutoFaceGaze)
+            ImGui.TextUnformatted(GameAutoFaceEnabled
+                ? "Final 1.5s only with both sources known. Duty Recorder is visual only."
+                : "Visual only · check ‘Automatically face target when using action’ in FFXIV.");
         ImGui.Checkbox("NAUR personal mitigation (live)",ref c.Mitigation);
         ImGui.Checkbox("Next spot (pink ring)",ref c.Previews);
         ImGui.Checkbox("Walking distance",ref c.Distances);
@@ -218,6 +225,7 @@ public sealed class DSR_Personal : SplatoonScript
     }
     readonly Frame f=new();
     IMechanic? mechanic;
+    DragonsGaze? gaze;
     Mitigation mitigation=new();
     uint zone;
     bool locked,rosterLocked,betweenPulls,replay;
@@ -230,7 +238,7 @@ public sealed class DSR_Personal : SplatoonScript
         f.Me=0; f.Phase=Phase.None; f.Scholar=null;
         Array.Clear(f.Seats); f.Actors.Clear(); f.Players.Clear(); f.Statuses.Clear(); f.Marks.Clear();
         locked=rosterLocked=betweenPulls=replay=readingMarks=false;
-        mechanic=null; mitigation=new(); banner=null;
+        mechanic=null; mitigation=new(); gaze=null; ClearBanner();
         casts.Clear(); icons.Clear(); markerOffset=null; firstIcon=0;
         ClearDisplay();
     }
@@ -352,7 +360,8 @@ public sealed class DSR_Personal : SplatoonScript
         if (next<f.Phase && !(next==Phase.Thordan && f.Phase==Phase.Rewind && e.Kind is Kind.Cast or Kind.Hit && e.Id==25544)) return;
         if (next!=f.Phase) {
             f.JoinedLate=f.Phase==Phase.None && next==Phase.King && e.Id is not (29156 or 29752);
-            f.Phase=next; firstIcon=0; banner=null;
+            f.Phase=next; firstIcon=0; ClearBanner();
+            gaze=next is Phase.Thordan or Phase.Dark?new():null;
             mechanic=next switch {
                 Phase.Vault=>new Vault(),Phase.Thordan=>new Thordan(),Phase.Nidhogg=>new Nidhogg(),
                 Phase.Eyes=>new Eyes(),Phase.Rewind=>new Rewind(),Phase.Dark=>new Dark(),
@@ -369,6 +378,7 @@ public sealed class DSR_Personal : SplatoonScript
             if (e.Id==27973 && !readingMarks) StartMarks();
         }
         mechanic?.Event(e,f);
+        gaze?.Event(e);
         if (!f.Practice) mitigation.Event(e,f);
     }
     static bool ActionId(uint id) => id is >=25292 and <=25316 or 25321 or >=25365 and <=25370 or
@@ -601,11 +611,103 @@ public sealed class DSR_Personal : SplatoonScript
             Observe(Kind.Gain,target,2056,target,path.Contains("firesword",StringComparison.Ordinal)?0x12A:0x12B);
     }
 
+    // Sacred Sever and Faith Unmoving have their own movement cues and clocks.
+    // Neither arriving at the stack nor being knocked back resolves the gaze.
+    internal sealed class DragonsGaze
+    {
+        static readonly string[] Faces=["FACE N","FACE NE","FACE E","FACE SE","FACE S","FACE SW","FACE W","FACE NW"];
+        static readonly Vector2[] Bearings=Enumerable.Range(0,8).Select(i=>Rotate(-Vector2.UnitY,i*MathF.PI/4)).ToArray();
+        const float GazeCos=.70710678f; // 45 degrees either side of the gaze source
+        Vector2? eye,king,origin,landing;
+        bool resolved,knocked;
+        int heading=-1;
+        long nextTurn;
+        internal long Due { get; private set; }
+
+        internal void Event(in Signal e)
+        {
+            switch (e.Kind,e.Id) {
+                case (Kind.Map,<=7) when e.Param==1 && e.Target==2:
+                    eye=Clock((int)e.Id,40);
+                    break;
+                case (Kind.Cast,25552):
+                    // Both recorded Sanctities hit 5.14s after cast start, not at the 4s visual.
+                    if (Due==0) Due=e.T+5150;
+                    if (e.Pos is { } pos && !Inside(pos,10)) king=pos;
+                    break;
+                case (Kind.Hit,25308) when Due!=0: knocked=true; break;
+                case (Kind.Hit,25553 or 25554): resolved=true; break;
+            }
+        }
+
+        // Minimize the worst sight line. Opposite sources still leave two
+        // perpendicular choices; summing their vectors loses that information.
+        static int Safest(Vector2 from,Vector2? end,Vector2 eye,Vector2 king)
+        {
+            var a=Vector2.Normalize(eye-from);
+            var b=Vector2.Normalize(king-from);
+            var c=end.HasValue?Vector2.Normalize(eye-end.Value):a;
+            var d=end.HasValue?Vector2.Normalize(king-end.Value):b;
+            int best=-1;
+            float limit=GazeCos;
+            for (int i=0;i<Bearings.Length;i++) {
+                var face=Bearings[i];
+                float worst=Math.Max(Vector2.Dot(face,a),Vector2.Dot(face,b));
+                if (end.HasValue) worst=Math.Max(worst,Math.Max(Vector2.Dot(face,c),Vector2.Dot(face,d)));
+                if (worst<limit) { limit=worst; best=i; }
+            }
+            return best;
+        }
+
+        internal string? Read(Frame f,Cue? move)
+        {
+            if (Due==0 || resolved || f.T>Due+750) return null;
+            if (king==null && f.Npc(f.Phase==Phase.Dark?0x3143u:0x313Cu) is { } boss && !Inside(boss.Pos,10))
+                king=boss.Pos;
+            if (eye is { } e && king is { } k && (!knocked || heading<0)) {
+                var from=knocked?f.Here:move?.To??f.Here;
+                // In Death the two effects are about 100ms apart. Pick a bearing
+                // good at both ends, and don't retarget it to the cleanse pool.
+                var end=f.Phase==Phase.Dark && !knocked?move?.Later:null;
+                if (from!=origin || end!=landing) {
+                    origin=from; landing=end;
+                    heading=Safest(from,end,e,k);
+                }
+            }
+            return heading<0?"LOOK AWAY · EYE + KING":Faces[heading];
+        }
+
+        bool Safe(Vector2 at,Vector2 direction) =>
+            Vector2.Dot(Vector2.Normalize(eye!.Value-at),direction)<GazeCos &&
+            Vector2.Dot(Vector2.Normalize(king!.Value-at),direction)<GazeCos;
+
+        internal unsafe void TryFace(Frame f,IPlayerCharacter me)
+        {
+            long left=Due-f.T;
+            if (heading<0 || left is <=0 or >1500 || f.T<nextTurn || left>650 && me.IsCasting ||
+                !float.IsFinite(me.Rotation) || !Inside(f.Here,21) || !float.IsFinite(me.Position.Y)) return;
+            var current=Forward(me.Rotation);
+            if (Safe(f.Here,current) && Safe(origin!.Value,current) && (landing==null || Safe(landing.Value,current))) return;
+            var direction=Bearings[heading];
+            if (!Safe(f.Here,direction)) return;
+            nextTurn=f.T+100;
+            if (!GameAutoFaceEnabled) return;
+            var manager=ActionManager.Instance();
+            if (manager==null) return;
+            var aim=me.Position+new Vector3(direction.X,0,direction.Y)*10;
+            manager->AutoFaceTargetPosition(&aim);
+        }
+    }
+
+    static bool GameAutoFaceEnabled =>
+        Svc.GameConfig.TryGet(UiControlOption.AutoFaceTargetOnAction,out bool enabled) && enabled;
+
     const uint Mint=0xFFE1FF5A,Ink=0xFF211208,Amber=0xFF45CCFF,Pink=0xFFD85BFF;
     static readonly Cue MissingSlot=new("CHECK DPS POSITION · /splatoon p");
     Cue? previous;
     bool pointed;
     string? banner;
+    (string? Face,string? Reminder,int Ticks) lastBanner;
     (string Text,int Yards,int Ticks,bool Holding) lastLabel;
     string label="";
 
@@ -630,7 +732,7 @@ public sealed class DSR_Personal : SplatoonScript
     void ClearDisplay()
     {
         Controller.Hide();
-        if (previous!=null && f.C.LogChanges) PluginLog.Information($"[DSR personal v3] {f.T} cue ended");
+        if (previous!=null && f.C.LogChanges) PluginLog.Information($"{LogTag} {f.T} cue ended");
         previous=null;
     }
     static bool OnFloor(Vector2 p,Phase phase) => phase switch {
@@ -689,28 +791,44 @@ public sealed class DSR_Personal : SplatoonScript
             }
         } else Show("Message",frame.Here,Amber,label);
         if (frame.C.LogChanges && (previous!=cue || pointed!=line))
-            PluginLog.Information($"[DSR personal v3] {frame.T} {frame.Slot} {frame.Phase} {cue.Text} here={frame.Here:F1} to={cue.To:F1} next={cue.Later:F1} arrow={line} due={cue.Due} via={cue.Via:F1}");
+            PluginLog.Information($"{LogTag} {frame.T} {frame.Slot} {frame.Phase} {cue.Text} here={frame.Here:F1} to={cue.To:F1} next={cue.Later:F1} arrow={line} due={cue.Due} via={cue.Via:F1}");
         previous=cue; pointed=line;
     }
     public override void OnUpdate()
     {
         bool ready=Ready();
-        if (BasePlayer is not {IsDead:false,CurrentHp:>0} || !ready || !Inside(f.Here,32)) {
-            banner=null;
+        var me=BasePlayer;
+        if (me is not {IsDead:false,CurrentHp:>0} || !ready || !Inside(f.Here,32)) {
+            ClearBanner();
             if (!ready && !locked && !betweenPulls && zone==Raid && Svc.Condition[ConditionFlag.InCombat] &&
-                BasePlayer is { IsDead:false } me && me.GetRole()==CombatRole.DPS) Render(MissingSlot,f);
+                me is { IsDead:false } && me.GetRole()==CombatRole.DPS) Render(MissingSlot,f);
             else ClearDisplay();
             return;
         }
-        Render(mechanic?.Read(f),f);
+        var move=mechanic?.Read(f);
+        Render(move,f);
+        string? face=gaze?.Read(f,move);
+        if (face!=null && f.C.AutoFaceGaze && !replay && (f.Practice || Svc.Condition[ConditionFlag.InCombat]))
+            gaze!.TryFace(f,me);
         string? reminder=(mechanic as Vault)?.Interrupt(f);
         if (reminder==null && f.C.Mitigation && !f.Practice) reminder=mitigation.Read(f);
-        if (reminder!=null && reminder!=banner && f.C.LogChanges &&
-            (banner==null || reminder.EndsWith(" NOW",StringComparison.Ordinal)))
-            PluginLog.Information($"[DSR personal v3] {f.T} {f.Slot} {f.Phase} {reminder}");
-        banner=reminder;
+        int ticks=face!=null && f.C.Countdowns?(int)Math.Max(0,(gaze!.Due-f.T+99)/100):0;
+        if (lastBanner==(face,reminder,ticks)) return;
+        if (f.C.LogChanges) {
+            if (face!=lastBanner.Face)
+                PluginLog.Information($"{LogTag} {f.T} {f.Slot} {f.Phase} {face??"gaze ended"} due={gaze!.Due}");
+            if (reminder!=null && reminder!=lastBanner.Reminder &&
+                (lastBanner.Reminder==null || reminder.EndsWith(" NOW",StringComparison.Ordinal)))
+                PluginLog.Information($"{LogTag} {f.T} {f.Slot} {f.Phase} {reminder}");
+        }
+        lastBanner=(face,reminder,ticks);
+        if (ticks>0) face+=$" · {ticks/10}.{ticks%10}s";
+        // A second physical ranged can have a Sacred Sever mit due during the gaze.
+        banner=face==null?reminder:reminder==null?face:$"{face}  |  {reminder}";
     }
-    // Interrupts and mitigation never replace the current movement instruction.
+    void ClearBanner() { banner=null; lastBanner=default; }
+
+    // Facing, interrupts and mitigation never replace the movement instruction.
     unsafe void DrawReminder()
     {
         if (banner is not string text || Svc.ClientState.TerritoryType!=zone ||
@@ -720,7 +838,7 @@ public sealed class DSR_Personal : SplatoonScript
         var pad=new Vector2(9,4)*ui;
         var available=view.Size-2*pad;
         if (available.X<=0 || available.Y<=0) return;
-        bool now=mechanic is Vault || text.EndsWith(" NOW",StringComparison.Ordinal);
+        bool now=lastBanner.Face!=null || mechanic is Vault || text.EndsWith(" NOW",StringComparison.Ordinal);
         var measure=ImGui.CalcTextSize(text);
         float scale=MathF.Min(now?1.85f:1.5f,MathF.Min(available.X/measure.X,available.Y/measure.Y));
         var size=measure*scale+2*pad;
@@ -1247,9 +1365,8 @@ public sealed class DSR_Personal : SplatoonScript
         // NDX-6bF2djrDMB-v (Strength), 2CYKJu6IHzBdolZu (DRK), Src8CpFxCAUUuZEM (role adjust).
         enum Part { Start, Bait, Side, Cleaves, Lightning, Rings, Dodge, Leaps, Soak, Rest, Swords, Middle, Ice, First, Run, Land, End, Swing, Done }
         const float Degree = MathF.PI / 180, Edge = 19.5f;
-        static readonly string[] Faces = { "FACE N", "FACE NE", "FACE E", "FACE SE", "FACE S", "FACE SW", "FACE W", "FACE NW" };
         Part part;
-        long expires, mercy, lineDue, lightning, ringAt, blueDue, stackDue, soakDue, gaze, iceDue, firstDue, secondDue, push, swing;
+        long expires, mercy, lineDue, lightning, ringAt, blueDue, stackDue, soakDue, iceDue, firstDue, secondDue, push, swing;
         int thrusts, lane = -1, ring, north = -1, blueSide = -1, soak = -1;
         int stackCall = -1, stackHint = -1;
         (int Rank, bool Lineup) pendingCall = (-1, false);
@@ -1262,10 +1379,9 @@ public sealed class DSR_Personal : SplatoonScript
         readonly Vector2?[] leapTowers = new Vector2?[8];
         readonly uint[] swords = new uint[2];
         readonly HashSet<uint> flares = new();
-        int drk = -1, turn, eye = -1, severs;
-        Vector2? king;
+        int drk = -1, turn, severs;
         long severAt;
-        bool looked, orbClear;
+        bool orbClear;
         readonly HashSet<uint> prey = new();
         // Each quadrant owns three possible edge towers (middle, CW, CCW). 12..15 are NE, SE, SW, NW.
         readonly Vector2?[] first = new Vector2?[16], second = new Vector2?[8];
@@ -1293,9 +1409,6 @@ public sealed class DSR_Personal : SplatoonScript
                     if (e.Base is >= 0x3159 and <= 0x315B) Thrust(e.Pos ?? f.At(e.Source));
                     if (e.Base == 0x315D && (e.Pos ?? f.At(e.Source)) is Vector2 quake && Inside(quake, 9))
                         impact ??= quake;
-                    break;
-                case Kind.Map when e.Id < 8 && e.Param == 1 && e.Target == 2:
-                    eye = (int)e.Id;
                     break;
                 case Kind.Icon when e.Id == 330 && part <= Part.Leaps:
                     if (e.Target == 0 || !blue.Add(e.Target)) break;
@@ -1373,8 +1486,6 @@ public sealed class DSR_Personal : SplatoonScript
                 case 25569: Advance(Part.Swords, t, 26000); break;
                 case 25552:
                     Advance(Part.Swords, t, 14000);
-                    if (gaze == 0) gaze = t + 4000;
-                    king ??= e.Pos ?? f.Npc(0x313C)?.Pos;
                     IdentifyKnights(f);
                     break;
                 case 25574: case 28590: case 28591: case 28592: case 29564:
@@ -1466,7 +1577,6 @@ public sealed class DSR_Personal : SplatoonScript
                     break;
                 case 25567: case 25568: Advance(Part.Rest, t); break;
                 case 25569: Advance(Part.Swords, t, 21500); break;
-                case 25553: case 25554: looked = true; break;
                 case 25571:
                     if (severs == 0 || t - severAt > 900) { ++severs; severAt = t; }
                     FinishSever(t);
@@ -1731,12 +1841,11 @@ public sealed class DSR_Personal : SplatoonScript
 
         Cue? Sever(Frame f)
         {
-            if (swords[0] == 0 && swords[1] == 0 && gaze == 0) return null;
+            if (swords[0] == 0 && swords[1] == 0) return null;
             if (drk < 0 || turn == 0) IdentifyKnights(f);
             int group = SwordSide(f);
-            bool avoid = !looked && gaze != 0;
-            if (group < 0 || drk < 0) return avoid ? new("LOOK AWAY · EYE + KING", Due: gaze) : null;
-            if (turn == 0) return new(avoid ? "LOOK AWAY · EYE + KING" : group == 0 ? "AWAY FROM DRK" : "BEHIND DRK", Due: gaze);
+            if (group < 0 || drk < 0) return null;
+            if (turn == 0) return new(group == 0 ? "AWAY FROM DRK" : "BEHIND DRK");
             int axis = (drk + (group == 0 ? 4 : 0)) & 7;
             // Towards N/S the third pair of flares clears the next notch. Towards E/W it is
             // the fifth pair. The latter start is the narrow gap midway between adjacent orbs.
@@ -1745,17 +1854,7 @@ public sealed class DSR_Personal : SplatoonScript
             var next = Wall(axis, turn * 33.75f);
             if (orbClear || flares.Count >= (early ? 6 : 10)) return new(turn > 0 ? "CW · STACK" : "CCW · STACK", next, Arrival: .4f);
             string text = group == 0 ? "STACK 1 · WAIT FOR ORB" : "STACK 2 · WAIT FOR ORB";
-            if (avoid)
-            {
-                text = "LOOK AWAY · EYE + KING";
-                if (eye >= 0 && king is { } boss && !Inside(boss, 10))
-                {
-                    var a = Vector2.Normalize(start - Clock(eye, 40));
-                    var b = Vector2.Normalize(start - boss);
-                    if ((a + b).LengthSquared() > .7f) text = Faces[Oct(Centre + a + b)];
-                }
-            }
-            return new(text, start, next, turn > 0 ? "THEN CW" : "THEN CCW", avoid ? gaze : 0, .35f);
+            return new(text, start, next, turn > 0 ? "THEN CW" : "THEN CCW", Arrival: .35f);
         }
 
         static int DefaultQuadrant(int seat) => seat switch { 0 or 6 => 0, 3 or 5 => 1, 1 or 7 => 2, _ => 3 };
@@ -2439,7 +2538,7 @@ public sealed class DSR_Personal : SplatoonScript
         private enum Step { Start, Wrath, Twisters, Baits, Break, Conga, Spread, Dodge, Shapes, Knocked, Meteors, Done, Spare }
         private Step step;
         private long expires, due;
-        private Vector2? diveNorth, knightOrigin, warrior, quakeNorth, eye, thordan;
+        private Vector2? diveNorth, knightOrigin, warrior, quakeNorth;
         private readonly Dictionary<uint,uint> pierces = new();
         private readonly HashSet<uint> thunder = new(), dooms = new();
         private readonly Dictionary<uint,Vector2> baitStart = new(), line = new();
@@ -2452,7 +2551,6 @@ public sealed class DSR_Personal : SplatoonScript
         private long lastLiquid, lastFlare, lastShape, doomDue;
         private static readonly int[] FixedLine = { 2, 6, 4, 0, 1, 5, 7, 3 };
         private static readonly int[] EastLine = { 0, 1, 4, 5, 6, 7, 2, 3 };
-        private static readonly string[] Facing = { "FACE N", "FACE NE", "FACE E", "FACE SE", "FACE S", "FACE SW", "FACE W", "FACE NW" };
 
         private void Enter(Step next, long end, long timer = 0)
         {
@@ -2665,7 +2763,6 @@ public sealed class DSR_Personal : SplatoonScript
             switch (e.Kind,e.Id)
             {
                 case (Kind.Timeline,0x1E43) when e.Base == 0x315D: quakeNorth = Axis(e.Pos ?? f.At(e.Source)) ?? quakeNorth; break;
-                case (Kind.Map,<= 7) when e.Param == 1 && e.Target == 2: eye = Clock((int)e.Id,40); break;
                 case (Kind.Hit,27540):
                     SnapshotLine(f,t);
                     if (e.Targets != null) foreach (var id in e.Targets) if (f.Seat(id) >= 0 || line.ContainsKey(id)) dooms.Add(id);
@@ -2699,10 +2796,7 @@ public sealed class DSR_Personal : SplatoonScript
                     if (e.Source == f.Me) partner = e.Target;
                     if (e.Target == f.Me) partner = e.Source;
                     break;
-                case (Kind.Cast,25552):
-                    Enter(Step.Shapes,t + 7500);
-                    if ((e.Pos ?? f.At(e.Source)) is { } boss && Axis(boss) != null) thordan = boss;
-                    break;
+                case (Kind.Cast,25552): Enter(Step.Shapes,t + 7500); break;
                 case (Kind.Cast,25308):
                     Enter(Step.Shapes,t + 6500);
                     if (step == Step.Shapes) due = t + 4000;
@@ -2787,18 +2881,6 @@ public sealed class DSR_Personal : SplatoonScript
             return Chains(f,n,doom,rank);
         }
 
-        private string Face(Frame f)
-        {
-            if (eye is not { } e) return "LOOK AWAY";
-            thordan ??= f.Npc(0x3143) is { } boss && Axis(boss.Pos) != null ? boss.Pos : null;
-            if (thordan is not { } b) return "LOOK AWAY";
-            Vector2 a = Vector2.Normalize(e - Centre), c = Vector2.Normalize(b - Centre);
-            Vector2 away = -a - c;
-            // Opposite gazes: turn perpendicular. Otherwise split the blind side.
-            if (away.LengthSquared() < .01f) away = Right(a);
-            return Facing[Oct(Centre + away)];
-        }
-
         private Cue Chains(Frame f, Vector2 n, bool doom, int rank)
         {
             var east = Right(n);
@@ -2809,7 +2891,7 @@ public sealed class DSR_Personal : SplatoonScript
             if (shape == 0 && step < Step.Knocked && !(launching && doom))
             {
                 if (!doom && icons.Count == 6 && !icons.ContainsValue(284) && f.T - lastShape > 500)
-                    return new("UNMARKED • N OR S / " + Face(f),Due:due);
+                    return new("UNMARKED • N OR S",Due:due);
                 if (rank < 0) return new(doom ? "ANCHOR YOUR CLEANSE" : "WAIT NORTH • CHECK SHAPE");
                 if (!doom) return new("WAIT NORTH • ADJUST",Centre + n * 3.5f + east * ((rank - 1.5f) * 2.8f));
                 if (outer) return new("BAIT CIRCLE",Centre + side * 6.5f * east);
@@ -2845,9 +2927,9 @@ public sealed class DSR_Personal : SplatoonScript
                     dir = n + (other == 1 ? east : -east);
             }
             string label = doom ? "ANCHOR" : shape == 284 ? "X • N/S" : "OPPOSITE MATCH";
-            if (dir is not { } v) return new(label + " / " + Face(f),Due:due);
+            if (dir is not { } v) return new(label,Due:due);
             Vector2 unit = Vector2.Normalize(v);
-            return new(label + " / " + Face(f),Centre + 2.7f * unit,Centre + 18.7f * unit,"KB",due,.22f);
+            return new(label,Centre + 2.7f * unit,Centre + 18.7f * unit,"KB",due,.22f);
         }
 
         private Cue? Meteors(Frame f)
