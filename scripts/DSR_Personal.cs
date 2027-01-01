@@ -37,8 +37,8 @@ public sealed class DSR_Personal : SplatoonScript
 {
     const uint Raid=968,Inn=179;
     public override HashSet<uint> ValidTerritories => [Raid,Inn];
-    public override Metadata Metadata => new(4,"Personal guides | DSR | UltiStrats + NAUR");
-    const string LogTag="[DSR personal v4]";
+    public override Metadata Metadata => new(5,"Personal guides | DSR | UltiStrats + NAUR");
+    const string LogTag="[DSR personal v5]";
     public enum Dps { M1,M2,R1,R2 }
     public enum LiveDps { Auto,M1,M2,R1,R2 }
     public sealed class Config
@@ -387,7 +387,7 @@ public sealed class DSR_Personal : SplatoonScript
         >=28049 and <=28065 or 28114 or 28115 or >=28206 and <=28209 or 28531 or 28532 or
         >=28590 and <=28592 or 28650 or 28651 or 28903 or 29050 or 29156 or 29346 or 29365 or
         >=29452 and <=29457 or >=29563 and <=29564 or >=29739 and <=29741 or >=29750 and <=29752;
-    static bool StatusId(uint id) => id is 562 or 769 or 860 or 960 or 1195 or 1203 or 1826 or 1934 or 1951 or 2056 or 2661 or 2707 or 2733 or 2748 or 2749 or
+    static bool StatusId(uint id) => id is 160 or 562 or 769 or 860 or 960 or 1195 or 1203 or 1209 or 1826 or 1934 or 1951 or 2056 or 2661 or 2707 or 2733 or 2748 or 2749 or
         >=2755 and <=2759 or >=2775 and <=2777 or 2833 or >=2896 and <=2903 or 2976 or >=3004 and <=3006 or 3131 or 3133;
     static bool Ground(uint id) => id is 25294 or 25321 or 25370 or 25564 or 25567 or 25570 or 25573 or
         27537 or 27542 or 28591 or 29564 or 28651 or 28061;
@@ -512,6 +512,11 @@ public sealed class DSR_Personal : SplatoonScript
         if (id is 7549 or 7560 or 7405 or 16889 or 16012 or 2887 or 25857) {
             if (set.Source?.EntityId==BasePlayer?.EntityId && Ready() && !f.Practice)
                 mitigation.Event(new(f.T,Kind.Hit,id,f.Me),f);
+            return;
+        }
+        if (id is 7548 or 7559) {
+            if (mechanic is Thordan && set.Source?.EntityId==BasePlayer?.EntityId && Ready())
+                Dispatch(new(f.T,Kind.Hit,id,f.Me));
             return;
         }
         if (id is 7551 or 7538 && mechanic is Vault && Ready()) {
@@ -810,7 +815,11 @@ public sealed class DSR_Personal : SplatoonScript
         string? face=gaze?.Read(f,move);
         if (face!=null && f.C.AutoFaceGaze && !replay && (f.Practice || Svc.Condition[ConditionFlag.InCombat]))
             gaze!.TryFace(f,me);
-        string? reminder=(mechanic as Vault)?.Interrupt(f);
+        string? reminder=mechanic switch {
+            Vault vault=>vault.Interrupt(f),
+            Thordan thordan=>thordan.Knockback(f),
+            _=>null
+        };
         if (reminder==null && f.C.Mitigation && !f.Practice) reminder=mitigation.Read(f);
         int ticks=face!=null && f.C.Countdowns?(int)Math.Max(0,(gaze!.Due-f.T+99)/100):0;
         if (lastBanner==(face,reminder,ticks)) return;
@@ -1385,9 +1394,20 @@ public sealed class DSR_Personal : SplatoonScript
         readonly HashSet<uint> prey = new();
         // Each quadrant owns three possible edge towers (middle, CW, CCW). 12..15 are NE, SE, SW, NW.
         readonly Vector2?[] first = new Vector2?[16], second = new Vector2?[8];
+        static readonly string[] TowerNames = [
+            "OUTER N", "OUTER N CW", "OUTER N CCW", "OUTER E", "OUTER E CW", "OUTER E CCW",
+            "OUTER S", "OUTER S CW", "OUTER S CCW", "OUTER W", "OUTER W CW", "OUTER W CCW",
+            "INNER NE", "INNER SE", "INNER SW", "INNER NW"
+        ];
+        static readonly string[] Ride = [
+            "RIDE KB · N", "RIDE KB · NE", "RIDE KB · E", "RIDE KB · SE",
+            "RIDE KB · S", "RIDE KB · SW", "RIDE KB · W", "RIDE KB · NW"
+        ];
         int firstCount, quadrant = -1, picked = -1, drops, gap;
         long lastDrop;
-        bool markedRole, inner, signalled;
+        bool markedRole, signalled, usedImmunity;
+        bool? ride;
+        string? firstLabel;
         Vector2? back, flank;
         int cuts;
         bool right;
@@ -1500,12 +1520,18 @@ public sealed class DSR_Personal : SplatoonScript
                     else if (iceDue == 0 && e.Id != 29564) iceDue = t + (e.Id is 28591 or 28592 ? 7500 : 7000);
                     break;
                 case 28651 when e.Pos is { } end:
-                    second[Oct(end)] = end;
-                    if (secondDue == 0) secondDue = t + 11000;
+                    int direction = Oct(end);
+                    // Keep the original launch point through sub-yalm packet rounding.
+                    if (second[direction] is not { } prior || Vector2.DistanceSquared(prior,end) > .05f * .05f)
+                        second[direction] = end;
+                    if (secondDue == 0) {
+                        secondDue = t + 11000;
+                        StartRun(f,t,8050);
+                    }
                     break;
                 case 25308:
-                    Advance(Part.Run, t, 6000);
-                    if (push == 0) push = t + 4000;
+                    StartRun(f,t,4000);
+                    if (part == Part.Run) push = t + 4000;
                     break;
                 case 25536: case 25537:
                     if (part == Part.Done || (part == Part.Swing && t - swing < 6000)) break;
@@ -1595,14 +1621,17 @@ public sealed class DSR_Personal : SplatoonScript
                     FinishSever(t);
                     break;
                 case 25575: case 28591: case 28592: Advance(Part.First, t, 5800); break;
-                case 29564:
-                    if (part < Part.Run) StartRun(f);
-                    Advance(Part.Run, t, 15000);
-                    break;
+                case 29564: StartRun(f,t,10400); break;
                 case 25577:
                     if (drops == 0 || t - lastDrop > 700) { ++drops; lastDrop = t; }
                     break;
-                case 25308: Advance(Part.Land, t, 4100); break;
+                case 7548 or 7559 when part == Part.Run && e.Source == f.Me:
+                    usedImmunity = true;
+                    break;
+                case 25308 when part < Part.Land:
+                    push = t;
+                    Advance(Part.Land, t, 4100);
+                    break;
                 case 28651: case 25534: Advance(Part.End, t); break;
                 case 25538 when part == Part.Swing:
                     if (cuts == 0 || t - lastCut > 500) { ++cuts; lastCut = t; }
@@ -1966,21 +1995,38 @@ public sealed class DSR_Personal : SplatoonScript
             PickTower();
             if (part == Part.Ice) ReadSignal(f);
             var tower = picked >= 0 ? first[picked] : null;
-            if (part == Part.First) return new(picked >= 12 ? "INNER TOWER" : picked < 0 ? "TAKE TOWER" : "OUTER TOWER", tower, Due: firstDue);
-            return new("ICE · PAIR", Clock(2 * quadrant, 11.25f), tower, picked >= 12 ? "THEN INNER" : picked < 0 ? "" : "THEN OUTER", iceDue);
+            if (part == Part.Ice)
+                return new("ICE · PAIR", Clock(2 * quadrant, 11.25f), tower, picked < 0 ? "" : TowerNames[picked], iceDue);
+            if (picked < 0) return new("TAKE TOWER", Due:firstDue);
+            // The first ring stays active until the soak. The pink setup point
+            // belongs to the ice quadrant, not necessarily the inner tower.
+            bool inside = picked >= 12;
+            int dir = SecondDirection(prey.Contains(f.Me));
+            firstLabel ??= TowerNames[picked] + (inside ? " · THEN " + Ride[dir] : " · IMMUNE LATER");
+            return new(firstLabel, tower, inside ? Clock(dir, 2) : null, "KB SETUP", firstDue);
         }
 
-        void StartRun(Frame f)
+        int SecondDirection(bool meteor) => (2 * quadrant + (meteor ? 4 : markedRole ? 0 : 1)) & 7;
+
+        void StartRun(Frame f, long t, int untilPush)
         {
+            // First soak -> Faith was 10.37s in both live patterns. The second
+            // ring and Faith casts also allow recovery after a missed soak event.
+            if (part >= Part.Run) return;
+            Advance(Part.Run,t,untilPush + 4100);
+            push = t + untilPush;
             ResolveRole(f);
+            if (markedRole) ride = false;
             if (quadrant < 0) return;
             PickTower();
-            // Take a single snapshot at the soak. A communicated tower change can put us on
-            // the inside instead of the wall; it must never change our second tower's direction.
-            inner = picked >= 12;
-            foreach (var p in first)
-                if (p is { } tower && Vector2.DistanceSquared(f.Here, tower) <= 9) { inner = Inside(tower, 7); break; }
-            if (!prey.Contains(f.Me)) return;
+            if (!prey.Contains(f.Me)) {
+                // Snapshot a communicated swap once. It changes how to get
+                // there, never which second tower belongs to this player.
+                if (picked >= 0) ride = picked >= 12;
+                foreach (var p in first)
+                    if (p is { } tower && Vector2.DistanceSquared(f.Here, tower) <= 9) { ride = Inside(tower, 7); break; }
+                return;
+            }
             int other = Outer(quadrant ^ 2);
             Vector2? opposite = other < 0 ? null : first[other];
             foreach (uint id in prey)
@@ -1993,31 +2039,42 @@ public sealed class DSR_Personal : SplatoonScript
             gap = (int)MathF.Round((angle < 0 ? 360 + angle : angle) / 30);
         }
 
+        internal string? Knockback(Frame f)
+        {
+            if (part != Part.Run || ride != false || usedImmunity || f.T >= push ||
+                f.Has(f.Me,1209) || f.Has(f.Me,160)) return null;
+            // The first soak is too early for a six-second buff. The fourth
+            // pair of comets leaves ~4.65s; the clock also works if drops are missed.
+            long left = push - f.T;
+            bool now = left <= 4600 || (drops >= 4 && left <= 5000);
+            return f.Job switch {
+                25 or 27 or 35 or 42 => now ? "SURECAST NOW" : "SURECAST SOON",
+                20 or 22 or 23 or 30 or 31 or 34 or 38 or 39 or 41 => now ? "ARM'S LENGTH NOW" : "ARM'S LENGTH SOON",
+                _ => now ? "KB IMMUNE NOW" : "KB IMMUNE SOON"
+            };
+        }
+
         Cue Run(Frame f)
         {
             bool meteor = prey.Contains(f.Me);
-            int dir = (2 * quadrant + (meteor ? 4 : markedRole ? 0 : 1)) & 7;
-            var end = quadrant < 0 ? null : second[dir];
-            if (part == Part.Land) return new("SOAK TOWER", end, Due: secondDue);
-            if (inner && !meteor)
-            {
-                Vector2? launch = end is { } target ? target - 16 * Vector2.Normalize(target - Centre) : null;
-                return new("RIDE KNOCKBACK", launch, end, "LAND HERE", push, .22f);
+            int dir = SecondDirection(meteor);
+            // All eight second towers are at 18y. Don't wait 2.3s for their casts.
+            Vector2? end = quadrant < 0 ? null : (second[dir] ??= Clock(dir,18));
+            if (part == Part.Land) {
+                // The effect precedes movement by ~0.5s and landing by ~1.15s.
+                bool flying = ride == true && f.T < push + 1200;
+                return new(flying ? "LAND HERE" : "SOAK TOWER", end, Due:secondDue != 0 ? secondDue : push + 3000,
+                    Arrival:2.4f, MarkerOnly:flying);
             }
-            if (!markedRole && picked < 0 && !meteor) return new("CHECK KB · TOWER", end, Due: push, MarkerOnly: true);
-            bool immune = push != 0 || drops >= 4;
-            if (meteor && drops < 7)
-            {
-                string route = gap switch
-                {
-                    4 => immune ? "KB IMMUNE · STUTTER CW" : "CW · STUTTER STEPS",
-                    5 => immune ? "KB IMMUNE · WEAVE CW" : "CW · WEAVE GAPS",
-                    _ => immune ? "KB IMMUNE · RUN CW" : "RUN CW · DROP 7"
-                };
-                return new(route, end, Due: push, MarkerOnly: true);
+            if (ride == true && end is { } target)
+                return new(Ride[dir], target - 16 * Vector2.Normalize(target - Centre), target, "LAND HERE", push, .22f);
+            if (ride == null) return new("CHECK KB · TOWER", end, Due:push, MarkerOnly:true);
+            if (meteor && drops < 7) {
+                string route = gap switch { 4 => "CW · STUTTER STEPS", 5 => "CW · WEAVE GAPS", _ => "RUN CW · DROP 7" };
+                return new(route, end, Due:push, MarkerOnly:true);
             }
             bool arc = end is { } p && Segment(Centre, f.Here, p) < 18;
-            return new(immune ? "KB IMMUNE · TOWER" : "FOLLOW EDGE · TOWER", end, Due: push, MarkerOnly: arc);
+            return new("FOLLOW EDGE · TOWER", end, Due:push, MarkerOnly:arc);
         }
 
         public Cue? Read(Frame f)
