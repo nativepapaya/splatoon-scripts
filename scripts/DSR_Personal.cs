@@ -37,8 +37,8 @@ public sealed class DSR_Personal : SplatoonScript
 {
     const uint Raid=968,Inn=179;
     public override HashSet<uint> ValidTerritories => [Raid,Inn];
-    public override Metadata Metadata => new(5,"Personal guides | DSR | UltiStrats + NAUR");
-    const string LogTag="[DSR personal v5]";
+    public override Metadata Metadata => new(6,"Personal guides | DSR | UltiStrats + NAUR");
+    const string LogTag="[DSR personal v6]";
     public enum Dps { M1,M2,R1,R2 }
     public enum LiveDps { Auto,M1,M2,R1,R2 }
     public sealed class Config
@@ -105,6 +105,7 @@ public sealed class DSR_Personal : SplatoonScript
     {
         // A safe area or a real collision can override the usual distance test.
         internal bool? Reached { get; init; }
+        internal bool PassThrough { get; init; }
         internal Vector2? Via { get; init; }
     }
     internal readonly record struct Actor(uint Id,uint Base,Vector2 Pos,float Rotation=0,bool Dead=false,
@@ -767,9 +768,10 @@ public sealed class DSR_Personal : SplatoonScript
             }
         }
         int ticks=frame.C.Countdowns && cue.Due>frame.T?(int)((cue.Due-frame.T+99)/100):0;
-        if (lastLabel!=(cue.Text,yards,ticks,hold)) {
-            lastLabel=(cue.Text,yards,ticks,hold);
-            label=hold && !cue.Text.StartsWith("HOLD",StringComparison.Ordinal) && !cue.Text.StartsWith("WAIT",StringComparison.Ordinal)
+        bool showHold=hold && !cue.PassThrough;
+        if (lastLabel!=(cue.Text,yards,ticks,showHold)) {
+            lastLabel=(cue.Text,yards,ticks,showHold);
+            label=showHold && !cue.Text.StartsWith("HOLD",StringComparison.Ordinal) && !cue.Text.StartsWith("WAIT",StringComparison.Ordinal)
                 ? "HOLD · "+cue.Text : cue.Text;
             if (yards>0) label+=$" · {yards}y";
             if (ticks>0) label+=$" · {ticks/10}.{ticks%10}s";
@@ -1403,11 +1405,15 @@ public sealed class DSR_Personal : SplatoonScript
             "RIDE KB · N", "RIDE KB · NE", "RIDE KB · E", "RIDE KB · SE",
             "RIDE KB · S", "RIDE KB · SW", "RIDE KB · W", "RIDE KB · NW"
         ];
-        int firstCount, quadrant = -1, picked = -1, drops, gap;
-        long lastDrop;
+        const int SoakToPush = 10400, CometInterval = 1430;
+        int firstCount, quadrant = -1, picked = -1, drops;
+        long lastDrop, runStart;
         bool markedRole, signalled, usedImmunity;
         bool? ride;
         string? firstLabel;
+        MeteorPath? meteors;
+        (string Action, int Tick) pressLabel;
+        string pressText = "";
         Vector2? back, flank;
         int cuts;
         bool right;
@@ -1621,8 +1627,9 @@ public sealed class DSR_Personal : SplatoonScript
                     FinishSever(t);
                     break;
                 case 25575: case 28591: case 28592: Advance(Part.First, t, 5800); break;
-                case 29564: StartRun(f,t,10400); break;
+                case 29564: StartRun(f,t,SoakToPush); break;
                 case 25577:
+                    if (part < Part.Run) StartRun(f,t,SoakToPush - CometInterval);
                     if (drops == 0 || t - lastDrop > 700) { ++drops; lastDrop = t; }
                     break;
                 case 7548 or 7559 when part == Part.Run && e.Source == f.Me:
@@ -1995,18 +2002,145 @@ public sealed class DSR_Personal : SplatoonScript
             PickTower();
             if (part == Part.Ice) ReadSignal(f);
             var tower = picked >= 0 ? first[picked] : null;
+            bool meteor = prey.Contains(f.Me);
+            if (meteor && meteors == null && tower is { } start)
+                meteors = PlanMeteors(f,start,false);
             if (part == Part.Ice)
-                return new("ICE · PAIR", Clock(2 * quadrant, 11.25f), tower, picked < 0 ? "" : TowerNames[picked], iceDue);
+                return new(meteor ? "PREY · ICE PAIR" : "ICE · PAIR", Clock(2 * quadrant, 11.25f),
+                    meteors?.First ?? tower, picked < 0 ? "" : meteor ? "DROP 1/7" : TowerNames[picked], iceDue);
+            if (meteor)
+                return meteors?.Soak(f.Here,firstDue) ?? new("PREY · THEN CW",tower,Due:firstDue);
             if (picked < 0) return new("TAKE TOWER", Due:firstDue);
             // The first ring stays active until the soak. The pink setup point
             // belongs to the ice quadrant, not necessarily the inner tower.
             bool inside = picked >= 12;
-            int dir = SecondDirection(prey.Contains(f.Me));
+            int dir = SecondDirection(false);
             firstLabel ??= TowerNames[picked] + (inside ? " · THEN " + Ride[dir] : " · IMMUNE LATER");
             return new(firstLabel, tower, inside ? Clock(dir, 2) : null, "KB SETUP", firstDue);
         }
 
         int SecondDirection(bool meteor) => (2 * quadrant + (meteor ? 4 : markedRole ? 0 : 1)) & 7;
+
+        // Tower 1 is also the first placement. Comet damage follows the
+        // placement by a full beat: do not wait for it to start running.
+        sealed class MeteorPath
+        {
+            const float Rim = 19.9f, Stride = 22.5f * Degree;
+            static readonly string[] Numbers = ["1/7","2/7","3/7","4/7","5/7","6/7","7/7"];
+            readonly Vector2[] points;
+            readonly string pace, finish;
+            readonly bool continuous;
+            Vector2? approach;
+            int exit = 7;
+            int lastIndex = -1;
+            string caption = "";
+
+            static float Angle(Vector2 a, Vector2 b) =>
+                MathF.Atan2(a.X * b.Y - a.Y * b.X, Vector2.Dot(a,b));
+
+            internal MeteorPath(Vector2 start, Vector2 other, int dest, bool staging)
+            {
+                var axis = Vector2.Normalize(start - Centre);
+                float span = Angle(axis,other - Centre);
+                if (span < 0) span += MathF.Tau;
+                // In the 120/240 pattern start toward the side of the tower
+                // that gives the short runner more room. Stay inside the soak.
+                if (staging && (span < 135 * Degree || span > 225 * Degree)) {
+                    float bias = (span < MathF.PI ? -3 : 3) * Degree;
+                    axis = Rotate(axis,bias);
+                    span -= bias;
+                }
+                // Reserve one full interval before the other first meteor.
+                // Cap the stride even on the long side: no Sprint required.
+                float step = Math.Min(Stride,span / 7);
+                continuous = span >= 165 * Degree;
+                pace = continuous ? "RUN CW" : span < 135 * Degree ? "STEP CW" : "PACE CW";
+                finish = dest == 0 ? "CW · N TOWER" : "CW · S TOWER";
+                // Go out from the ice pair before turning toward a side
+                // tower. A straight diagonal can graze the intercardinal fire.
+                if (staging && MathF.Abs(axis.X) > .25f) approach = Clock(dest + 4,16);
+                var end = Clock(dest,Rim) - Centre;
+                float tail = Angle(Rotate(axis,6 * step),end);
+                int legs = Math.Max(1,(int)MathF.Ceiling(tail / Stride));
+                points = new Vector2[7 + legs];
+                for (int i=0;i<7;i++) points[i] = Centre + Rim * Rotate(axis,i * step);
+                // Reach the outer half of the final tower without drawing
+                // a chord through the fire/ice puddles after the seventh drop.
+                for (int i=1;i<=legs;i++) points[6+i] = Centre + Rotate(end,tail * (i-legs) / legs);
+            }
+
+            internal Vector2 First => points[0];
+
+            internal Cue Soak(Vector2 here, long due)
+            {
+                if (lastIndex < 0) { lastIndex = 0; caption = "1/7 · THEN " + pace; }
+                if (approach is { } via && (Vector2.Dot(here - via,via - Centre) >= -4 ||
+                    Vector2.DistanceSquared(here,First) <= 9)) approach = null;
+                return new Cue(caption, First, points[1], Numbers[1], due, .4f) { Via = approach };
+            }
+
+            static bool Passed(Vector2 here, Vector2 point)
+            {
+                var a = point - Centre;
+                var b = here - Centre;
+                return Vector2.Dot(a,b) > 0 && a.X * b.Y > a.Y * b.X;
+            }
+
+            internal Cue Read(Frame f, int index, long due, long towerDue)
+            {
+                if (index >= 7) {
+                    while (exit < points.Length-1 && (Passed(f.Here,points[exit]) ||
+                        Vector2.DistanceSquared(f.Here,points[exit]) <= 1)) ++exit;
+                    index = exit;
+                }
+                bool dropping = index < 7;
+                bool final = index == points.Length-1;
+                if (lastIndex != index) {
+                    lastIndex = index;
+                    caption = dropping ? pace + " · " + Numbers[index] : finish;
+                }
+                var spot = points[index];
+                // Don't send someone who is a little ahead backwards into a
+                // previous drop. A late approach follows the rim, never mid.
+                bool passed = dropping && Passed(f.Here,spot);
+                Vector2? via = null;
+                if (!passed && Vector2.DistanceSquared(f.Here,spot) > 100) {
+                    var prior = points[index-1];
+                    if (Vector2.DistanceSquared(f.Here,prior) > 100) {
+                        // More than a beat behind: the nearest forward rim leg
+                        // is still useful, but never claim it as a drop site.
+                        int next = 1;
+                        while (next < index && (Passed(f.Here,points[next]) ||
+                            Vector2.DistanceSquared(f.Here,points[next]) <= 1)) ++next;
+                        var ahead = points[next];
+                        return new("CW · EDGE",ahead,spot,caption,dropping ? due : towerDue,
+                            MarkerOnly:Vector2.DistanceSquared(f.Here,ahead) > 100) { PassThrough = true };
+                    }
+                    via = prior;
+                }
+                bool inTower = final && Vector2.DistanceSquared(f.Here,Centre + (spot - Centre) * (18 / Rim)) <= 2.4f * 2.4f;
+                return new Cue(caption,spot,final ? null : points[index+1],index < 6 ? Numbers[index+1] : "NEXT",
+                    dropping ? due : towerDue,final ? 1 : .45f) {
+                    Via = via, Reached = passed || inTower ? true : null, PassThrough = !final && (!dropping || continuous)
+                };
+            }
+        }
+
+        MeteorPath? PlanMeteors(Frame f, Vector2 from, bool onSoak)
+        {
+            int other = Outer(quadrant ^ 2);
+            Vector2? opposite = other < 0 ? null : first[other];
+            // Only the other starting drop bounds our available arc. Never
+            // chase either runner once the first towers have resolved.
+            if (onSoak)
+                foreach (uint id in prey) {
+                    if (id == f.Me || f.At(id) is not { } pos) continue;
+                    int slot = TowerIndex(pos);
+                    if (slot / 3 == (quadrant ^ 2) && first[slot] is { } tower &&
+                        Vector2.DistanceSquared(pos,tower) <= 9) opposite = pos;
+                }
+            return opposite is { } b ? new MeteorPath(from,b,SecondDirection(true),!onSoak) : null;
+        }
 
         void StartRun(Frame f, long t, int untilPush)
         {
@@ -2015,6 +2149,7 @@ public sealed class DSR_Personal : SplatoonScript
             if (part >= Part.Run) return;
             Advance(Part.Run,t,untilPush + 4100);
             push = t + untilPush;
+            runStart = push - SoakToPush;
             ResolveRole(f);
             if (markedRole) ride = false;
             if (quadrant < 0) return;
@@ -2027,16 +2162,10 @@ public sealed class DSR_Personal : SplatoonScript
                     if (p is { } tower && Vector2.DistanceSquared(f.Here, tower) <= 9) { ride = Inside(tower, 7); break; }
                 return;
             }
-            int other = Outer(quadrant ^ 2);
-            Vector2? opposite = other < 0 ? null : first[other];
-            foreach (uint id in prey)
-                if (id != f.Me && f.At(id) is { } pos && !Inside(pos, 14)) opposite = pos;
-            Vector2? from = !Inside(f.Here, 14) ? f.Here : picked >= 0 ? first[picked] : null;
-            if (from is not { } a || opposite is not { } b) return;
-            a -= Centre;
-            b -= Centre;
-            float angle = MathF.Atan2(a.X * b.Y - a.Y * b.X, Vector2.Dot(a, b)) / Degree;
-            gap = (int)MathF.Round((angle < 0 ? 360 + angle : angle) / 30);
+            if (untilPush == SoakToPush && !Inside(f.Here,14))
+                meteors = PlanMeteors(f,f.Here,true) ?? meteors;
+            else if (meteors == null && picked >= 0 && first[picked] is { } start)
+                meteors = PlanMeteors(f,start,false);
         }
 
         internal string? Knockback(Frame f)
@@ -2046,12 +2175,19 @@ public sealed class DSR_Personal : SplatoonScript
             // The first soak is too early for a six-second buff. The fourth
             // pair of comets leaves ~4.65s; the clock also works if drops are missed.
             long left = push - f.T;
-            bool now = left <= 4600 || (drops >= 4 && left <= 5000);
-            return f.Job switch {
-                25 or 27 or 35 or 42 => now ? "SURECAST NOW" : "SURECAST SOON",
-                20 or 22 or 23 or 30 or 31 or 34 or 38 or 39 or 41 => now ? "ARM'S LENGTH NOW" : "ARM'S LENGTH SOON",
-                _ => now ? "KB IMMUNE NOW" : "KB IMMUNE SOON"
+            string action = f.Job switch {
+                25 or 27 or 35 or 42 => "SURECAST",
+                20 or 22 or 23 or 30 or 31 or 34 or 38 or 39 or 41 => "ARM'S LENGTH",
+                _ => "KB IMMUNE"
             };
+            int tick = left <= 4600 || drops >= 4 && left <= 5000 ? 0 :
+                f.C.Countdowns ? (int)((left - 4600 + 99) / 100) : -1;
+            if (pressLabel != (action,tick)) {
+                pressLabel = (action,tick);
+                pressText = tick == 0 ? action + " NOW" : tick < 0 ? action + " SOON" :
+                    $"{action} · {tick/10}.{tick%10}s";
+            }
+            return pressText;
         }
 
         Cue Run(Frame f)
@@ -2060,19 +2196,23 @@ public sealed class DSR_Personal : SplatoonScript
             int dir = SecondDirection(meteor);
             // All eight second towers are at 18y. Don't wait 2.3s for their casts.
             Vector2? end = quadrant < 0 ? null : (second[dir] ??= Clock(dir,18));
+            long towerDue = secondDue != 0 ? secondDue : push + 3000;
+            if (meteor && meteors != null) {
+                // Each 25577 pair corresponds to the next placement, not the
+                // one just resolved on screen. A missed pair cannot stall the route.
+                int index = part == Part.Land ? 7 : 1 + Math.Max(drops,(int)((f.T - runStart) / CometInterval));
+                return meteors.Read(f,index,runStart + index * CometInterval,towerDue);
+            }
             if (part == Part.Land) {
                 // The effect precedes movement by ~0.5s and landing by ~1.15s.
                 bool flying = ride == true && f.T < push + 1200;
-                return new(flying ? "LAND HERE" : "SOAK TOWER", end, Due:secondDue != 0 ? secondDue : push + 3000,
+                return new(flying ? "LAND HERE" : "SOAK TOWER", end, Due:towerDue,
                     Arrival:2.4f, MarkerOnly:flying);
             }
             if (ride == true && end is { } target)
                 return new(Ride[dir], target - 16 * Vector2.Normalize(target - Centre), target, "LAND HERE", push, .22f);
             if (ride == null) return new("CHECK KB · TOWER", end, Due:push, MarkerOnly:true);
-            if (meteor && drops < 7) {
-                string route = gap switch { 4 => "CW · STUTTER STEPS", 5 => "CW · WEAVE GAPS", _ => "RUN CW · DROP 7" };
-                return new(route, end, Due:push, MarkerOnly:true);
-            }
+            if (meteor) return new("PREY · RUN CW ON EDGE",Due:push);
             bool arc = end is { } p && Segment(Centre, f.Here, p) < 18;
             return new("FOLLOW EDGE · TOWER", end, Due:push, MarkerOnly:arc);
         }
