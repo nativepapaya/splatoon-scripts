@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Dragonsong's Reprise (Ultimate) · UltiStrats / NAUR personal DPS guide.
 // Splatoon integration based on this repository's UWU, FRU and DMU guides.
-// Optional gaze facing only. No movement, targeting, ability use or placement of marks.
+// Optional gaze and Westhogg facing. No movement, targeting, ability use or placement of marks.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -37,8 +37,8 @@ public sealed class DSR_Personal : SplatoonScript
 {
     const uint Raid=968,Inn=179;
     public override HashSet<uint> ValidTerritories => [Raid,Inn];
-    public override Metadata Metadata => new(10,"Personal guides | DSR | UltiStrats + NAUR");
-    const string LogTag="[DSR personal v10]";
+    public override Metadata Metadata => new(11,"Personal guides | DSR | UltiStrats + NAUR");
+    const string LogTag="[DSR personal v11]";
     public enum Dps { M1,M2,R1,R2 }
     public enum LiveDps { Auto,M1,M2,R1,R2 }
     public sealed class Config
@@ -47,7 +47,7 @@ public sealed class DSR_Personal : SplatoonScript
         public Dps Slot=Dps.R2;
         public Dps Caster=Dps.R2,BreathAnchor=Dps.M1,VowMelee=Dps.M1,VowCaster=Dps.R2;
         internal bool ValidVowMelee => VowMelee is Dps.M1 or Dps.M2;
-        public bool FixedConga,AutoFaceGaze;
+        public bool FixedConga,AutoFaceGaze,AutoFaceWest;
         public bool Distances=true,Countdowns=true,Previews=true,Mitigation=true,LogChanges=true;
     }
     Config C => Controller.GetConfig<Config>();
@@ -82,9 +82,10 @@ public sealed class DSR_Personal : SplatoonScript
         ImGuiEx.EnumCombo("P6 Mortal Vow last",ref c.VowCaster);
         if (c.VowMelee==c.VowCaster) ImGui.TextUnformatted("Choose different players for the two passes.");
         ImGui.Checkbox("Automatic gaze facing (P2 / P5)",ref c.AutoFaceGaze);
-        if (c.AutoFaceGaze)
+        ImGui.Checkbox("Automatic west facing (P3 arrows)",ref c.AutoFaceWest);
+        if (c.AutoFaceGaze || c.AutoFaceWest)
             ImGui.TextUnformatted(GameAutoFaceEnabled
-                ? "Final 1.5s only with both sources known. Duty Recorder is visual only."
+                ? "Turns in the final 1.5s. Duty Recorder is visual only."
                 : "Visual only · check ‘Automatically face target when using action’ in FFXIV.");
         ImGui.Checkbox("NAUR personal mitigation (live)",ref c.Mitigation);
         ImGui.Checkbox("Next spot (pink ring)",ref c.Previews);
@@ -106,6 +107,7 @@ public sealed class DSR_Personal : SplatoonScript
         // A safe area or a real collision can override the usual distance test.
         internal bool? Reached { get; init; }
         internal bool PassThrough { get; init; }
+        internal bool FaceWest { get; init; }
         internal bool QuietFinish { get; init; }
         internal Vector2? Via { get; init; }
         // This deadline is when to act, not when the next ground effect hits.
@@ -236,12 +238,12 @@ public sealed class DSR_Personal : SplatoonScript
     Mitigation mitigation=new();
     uint zone;
     bool locked,rosterLocked,betweenPulls,replay;
-    long last=-1,wall,seatsAt,snapshotAt;
+    long last=-1,wall,seatsAt,snapshotAt,nextTurn;
     float speed;
     public override void OnReset()
     {
         zone=Svc.ClientState.TerritoryType;
-        last=-1; seatsAt=snapshotAt=0;
+        last=-1; seatsAt=snapshotAt=nextTurn=0;
         f.Me=0; f.Phase=Phase.None; f.Scholar=null;
         f.KingSet=0;
         Array.Clear(f.Seats); f.Actors.Clear(); f.Players.Clear(); f.Statuses.Clear(); f.Marks.Clear();
@@ -383,8 +385,11 @@ public sealed class DSR_Personal : SplatoonScript
             if (e.Id==25302) firstIcon=234;
             if (e.Id==25555) firstIcon=330;
             if (e.Id is 25303 or 25565 or 25569 or 25310) firstIcon=0;
-            if (e.Id==27973 && !readingMarks) StartMarks();
         }
+        // A reload may first see the flame statuses or Akh Morn. Baseline
+        // existing marks once, before accepting any later live assignments.
+        if (!readingMarks && (e.Kind,e.Id) is (Kind.Cast or Kind.Hit,27973 or 27974) or (Kind.Gain,2758 or 2759))
+            StartMarks();
         mechanic?.Event(e,f);
         gaze?.Event(e);
         if (!f.Practice) mitigation.Event(e,f);
@@ -634,7 +639,6 @@ public sealed class DSR_Personal : SplatoonScript
         Vector2? eye,king,origin,landing;
         bool resolved,knocked;
         int heading=-1;
-        long nextTurn;
         internal long Due { get; private set; }
 
         internal void Event(in Signal e)
@@ -694,28 +698,39 @@ public sealed class DSR_Personal : SplatoonScript
             Vector2.Dot(Vector2.Normalize(eye!.Value-at),direction)<GazeCos &&
             Vector2.Dot(Vector2.Normalize(king!.Value-at),direction)<GazeCos;
 
-        internal unsafe void TryFace(Frame f,IPlayerCharacter me)
+        internal Vector2? Correction(Frame f,float rotation)
         {
-            long left=Due-f.T;
-            if (heading<0 || left is <=0 or >1500 || f.T<nextTurn || left>650 && me.IsCasting ||
-                !float.IsFinite(me.Rotation) || !Inside(f.Here,21) || !float.IsFinite(me.Position.Y)) return;
-            var current=Forward(me.Rotation);
-            if (Safe(f.Here,current) && Safe(origin!.Value,current) && (landing==null || Safe(landing.Value,current))) return;
+            if (heading<0) return null;
+            var current=Forward(rotation);
+            if (Safe(f.Here,current) && Safe(origin!.Value,current) && (landing==null || Safe(landing.Value,current))) return null;
             var direction=Bearings[heading];
-            if (!Safe(f.Here,direction)) return;
-            nextTurn=f.T+100;
-            if (!GameAutoFaceEnabled) return;
-            var manager=ActionManager.Instance();
-            if (manager==null) return;
-            var aim=me.Position+new Vector3(direction.X,0,direction.Y)*10;
-            manager->AutoFaceTargetPosition(&aim);
+            return Safe(f.Here,direction) ? direction : null;
         }
+    }
+
+    unsafe void TryFace(IPlayerCharacter me,long due,bool west)
+    {
+        // The arrow's status clock can expire slightly before its jump effect.
+        // Keep correcting intervening attacks until the hit, with a bounded grace.
+        long left=due-f.T;
+        if (replay || due==0 || left>1500 || (west ? left < -500 : left<=0) || f.T<nextTurn ||
+            !f.Practice && !Svc.Condition[ConditionFlag.InCombat] || left>650 && me.IsCasting ||
+            !float.IsFinite(me.Rotation) || !Inside(f.Here,21) || !float.IsFinite(me.Position.Y)) return;
+        var correction=west ? -Vector2.UnitX : gaze!.Correction(f,me.Rotation);
+        if (correction is not Vector2 direction) return;
+        nextTurn=f.T+100;
+        if (!GameAutoFaceEnabled) return;
+        var manager=ActionManager.Instance();
+        if (manager==null) return;
+        var aim=me.Position+new Vector3(direction.X,0,direction.Y)*10;
+        manager->AutoFaceTargetPosition(&aim);
     }
 
     static bool GameAutoFaceEnabled =>
         Svc.GameConfig.TryGet(UiControlOption.AutoFaceTargetOnAction,out bool enabled) && enabled;
 
     const uint Mint=0xFFE1FF5A,Ink=0xFF211208,Amber=0xFF45CCFF,Pink=0xFFD85BFF;
+    const string WestReady="WEST OK";
     static readonly Cue MissingSlot=new("CHECK DPS POSITION · /splatoon p");
     Cue? previous;
     bool pointed;
@@ -826,15 +841,20 @@ public sealed class DSR_Personal : SplatoonScript
         var move=mechanic?.Read(f);
         Render(move,f);
         string? face=gaze?.Read(f,move);
-        if (face!=null && f.C.AutoFaceGaze && !replay && (f.Practice || Svc.Condition[ConditionFlag.InCombat]))
-            gaze!.TryFace(f,me);
+        string? action=face ?? move?.ActionText;
+        if (move is { FaceWest:true } drop) {
+            // Within 4° of west the heading contributes <1y of error at 14y.
+            // Confirm observed rotation, never a requested turn or arrival.
+            bool aligned=MathF.Sin(me.Rotation)<=-.99756405f;
+            action=aligned ? WestReady : "FACE WEST";
+            if (!aligned && f.C.AutoFaceWest) TryFace(me,drop.Due,west:true);
+        } else if (face!=null && f.C.AutoFaceGaze) TryFace(me,gaze!.Due,west:false);
         string? reminder=mechanic switch {
             Vault vault=>vault.Interrupt(f) ?? vault.Knockback(f),
             Thordan thordan=>thordan.Departure(f) ?? thordan.Knockback(f),
             _=>null
         };
         if (reminder==null && f.C.Mitigation && !f.Practice) reminder=mitigation.Read(f);
-        string? action=face ?? move?.ActionText;
         long due=face!=null ? gaze!.Due : move?.ActionDue ?? 0;
         bool timed=action!=null && due>0;
         bool urgent=action!=null && (face!=null || !timed || due<=f.T);
@@ -878,7 +898,8 @@ public sealed class DSR_Personal : SplatoonScript
         if (p.Y<view.Pos.Y && Svc.GameGui.WorldToScreen(me.Position,out var feet)) p.Y=feet.Y+24*ui;
         p=Vector2.Clamp(p,view.Pos,view.Pos+view.Size-size);
         var draw=ImGui.GetForegroundDrawList(view);
-        draw.AddRectFilled(p,p+size,now?0xFF00FFFF:Amber,5*ui);
+        uint fill=lastBanner.Action==WestReady ? 0xFF70F555u : now ? 0xFF00FFFFu : Amber;
+        draw.AddRectFilled(p,p+size,fill,5*ui);
         draw.AddText(ImGui.GetFont(),font*scale,p+pad,0xFF000000,text);
     }
 
@@ -923,8 +944,11 @@ public sealed class DSR_Personal : SplatoonScript
         bool staged;
         long spacingUntil;
         int lane = -1;
-        uint shape, circle, partner;
+        uint shape, circle, partner, eastCandidate;
         int circleSide = -1;
+        Vector2 eastSample;
+        long eastSince, shapeStart;
+        bool circleLocked;
         uint interruptCaster;
         long interruptDue;
         int interruptTick;
@@ -964,6 +988,7 @@ public sealed class DSR_Personal : SplatoonScript
                 uint who = e.Target != 0 ? e.Target : e.Source;
                 if (e.Id == 234 && step <= Step.South)
                 {
+                    if (who == 0 || f.Seat(who) < 0 && !f.Players.ContainsKey(who)) return;
                     if (step < Step.North) Begin(Step.North, t + 8500);
                     if (step == Step.North && north.Count < 4) north.Add(who);
                     else if (!north.Contains(who)) south.Add(who);
@@ -975,15 +1000,27 @@ public sealed class DSR_Personal : SplatoonScript
                         grinnaux = null;
                         Begin(Step.Shapes, t + 9500);
                     }
-                    if (who == f.Me) shape = e.Id;
-                    else if (e.Id == 281) circle = who;
+                    if (who == f.Me && shape == 0)
+                    {
+                        shape = e.Id;
+                        shapeStart = t;
+                    }
+                    else if (e.Id == 281 && who != f.Me && f.Seat(who) >= 4 && circle == 0)
+                    {
+                        circle = who;
+                        if (circle != partner) eastCandidate = 0;
+                    }
                 }
                 return;
             }
             if (e.Kind == Kind.Link)
             {
                 if (e.Id == 84 && step < Step.Opener) Begin(Step.Opener, t + 10000);
-                if (e.Id == 9 && (e.Source == f.Me || e.Target == f.Me)) partner = e.Source == f.Me ? e.Target : e.Source;
+                if (e.Id == 9 && partner == 0 && (e.Source == f.Me || e.Target == f.Me))
+                {
+                    uint other = e.Source == f.Me ? e.Target : e.Source;
+                    if (other != f.Me && f.Seat(other) >= 4) partner = other;
+                }
                 return;
             }
             if (e.Kind == Kind.Cast)
@@ -1178,6 +1215,10 @@ public sealed class DSR_Personal : SplatoonScript
             Segment(mine, Centre, Centre + (other - Centre) * 2) < 4 ||
             Segment(other, Centre, Centre + (mine - Centre) * 2) < 4;
 
+        // Allow half a second to react and the full walk at 6y/s.
+        static bool Reachable(Frame f, Vector2 goal, long remaining) =>
+            remaining >= 500 + Vector2.Distance(f.Here, goal) * (1000f / 6);
+
         Cue Slash(Frame f)
         {
             bool second = step == Step.South;
@@ -1195,11 +1236,17 @@ public sealed class DSR_Personal : SplatoonScript
             {
                 start = f.Here;
                 staged = Inside(start, 5.5f);
-                lane = f.Melee ? (f.First ? 1 : 2) : (f.First ? 0 : 3);
-                if (MathF.Abs(start.X - Centre.X) >= 1)
-                    for (int i = 0; i < 4; i++)
-                        if (Vector2.DistanceSquared(start, Ray(i, second)) < Vector2.DistanceSquared(start, Ray(lane, second)))
-                            lane = i;
+                // A real ray or a wide lateral setup is deliberate. A small
+                // offset in the stack (or a distant previous spot) isn't.
+                lane = Claim(start, second);
+                if (lane < 0)
+                {
+                    lane = f.Melee ? (f.First ? 1 : 2) : (f.First ? 0 : 3);
+                    if (staged && MathF.Abs(start.X - Centre.X) >= 3)
+                        for (int i = 0; i < 4; i++)
+                            if (Vector2.DistanceSquared(start, Ray(i, second)) < Vector2.DistanceSquared(start, Ray(lane, second)))
+                                lane = i;
+                }
             }
             if (second && south.Count < 4 && north.Count == 4)
                 foreach (uint id in f.Seats)
@@ -1222,16 +1269,15 @@ public sealed class DSR_Personal : SplatoonScript
                 }
                 if (count == 3) break;
             }
-            if (BitOperations.PopCount((uint)occupied) == 3)
+            if (due != 0 && BitOperations.PopCount((uint)occupied) == 3)
             {
                 int open = BitOperations.TrailingZeroCount(~(uint)occupied);
-                // Budget half a second to react and the full walk at 6y/s.
-                if (due - f.T >= 500 + Vector2.Distance(f.Here, Ray(open, second)) * (1000f / 6))
+                if (Reachable(f, Ray(open, second), due - f.T))
                 {
                     if (lane != open) spacingUntil = 0;
                     lane = open;
-                    staged = false;
                 }
+                staged = false;
             }
 
             var goal = Ray(lane, second);
@@ -1251,24 +1297,63 @@ public sealed class DSR_Personal : SplatoonScript
                 second ? "" : "STACK N", due, .25f) { Reached = correct ? false : null };
         }
 
-        int ShapeSide(Frame f)
+        static Vector2? Launch(int dir, Vector2 boss)
+        {
+            Vector2 landing = Clock(dir, dir is 2 or 6 ? 19.5f : 21);
+            Vector2 delta = landing - boss;
+            return delta.LengthSquared() < 17 * 17 ? null : landing - Vector2.Normalize(delta) * 16;
+        }
+
+        int ShapeSide(Frame f, Vector2? origin)
         {
             if (shape == 282) return 7;
             if (shape == 283) return 5;
             if (shape != 281) return -1;
+            if (circleLocked || step == Step.Spread) return circleSide;
+
             uint other = circle != 0 ? circle : partner;
-            // All DPS preposition west. Honor an east claim; if neither has gone
-            // east, break the circle tie west to east in DPS slot order.
-            if (circleSide < 0 && other != 0)
+            int seat = f.Seat(other);
+            if (seat < 4) return -1;
+
+            // West is the common staging point, not a claim. Give both DPS
+            // complementary instructions immediately, even before either moves.
+            circleSide = f.Index < seat ? 6 : 2;
+            long remaining = (due != 0 ? due : shapeStart + 4000) - f.T;
+            // Leave time for a full W/E exchange, even if I'm already east.
+            if (remaining < 1800)
             {
-                bool mineEast = f.Here.X > Centre.X + 2;
-                bool otherEast = f.At(other) is { } p && p.X > Centre.X + 2;
-                if (mineEast != otherEast) circleSide = mineEast ? 2 : 6;
-                else
-                {
-                    int seat = f.Seat(other);
-                    if (seat >= 4 && seat != f.Index) circleSide = f.Index < seat ? 6 : 2;
-                }
+                circleLocked = true;
+                return circleSide;
+            }
+            if (origin is not Vector2 boss || !f.Players.TryGetValue(other, out var peer) ||
+                Launch(2, boss) is not Vector2 east)
+            {
+                eastCandidate = 0;
+                return circleSide;
+            }
+            bool mineEast = Vector2.DistanceSquared(f.Here, east) <= 2.25f;
+            bool otherEast = Vector2.DistanceSquared(peer, east) <= 2.25f;
+            if (mineEast == otherEast)
+            {
+                eastCandidate = 0;
+                return circleSide;
+            }
+
+            // A single circle must actually stop at the launch, not just
+            // pass through it. Keep that declaration through the regroup.
+            uint claimant = mineEast ? f.Me : other;
+            Vector2 point = mineEast ? f.Here : peer;
+            if (eastCandidate != claimant || Vector2.DistanceSquared(eastSample, point) > .25f)
+            {
+                eastCandidate = claimant;
+                eastSample = point;
+                eastSince = f.T;
+            }
+            else if (f.T - eastSince >= 300)
+            {
+                int side = mineEast ? 2 : 6;
+                if (Launch(side, boss) is Vector2 goal && Reachable(f, goal, remaining)) circleSide = side;
+                circleLocked = true;
             }
             return circleSide;
         }
@@ -1278,7 +1363,7 @@ public sealed class DSR_Personal : SplatoonScript
             // Use the fixed formation while Grinnaux is moving. Only Faith
             // Unmoving supplies the actual launch origin; never chase him.
             Vector2? origin = due == 0 ? Centre : grinnaux;
-            int dir = ShapeSide(f);
+            int dir = ShapeSide(f, origin);
             Vector2? edge = dir < 0 ? null : Clock(dir, dir is 2 or 6 ? 20.5f : 25);
             if (step == Step.Spread)
                 return new("BREAK • SPREAD", edge, Due: due, MarkerOnly: f.T < flightUntil);
@@ -1290,10 +1375,8 @@ public sealed class DSR_Personal : SplatoonScript
             };
             if (dir < 0 || origin is not { } boss) return new(label, Due: due);
             // Aim from the cast origin, then stretch out after the forced push.
-            Vector2 landing = Clock(dir, dir is 2 or 6 ? 19.5f : 21);
-            Vector2 delta = landing - boss;
-            if (delta.LengthSquared() < 17 * 17) return new(label, edge, Due: due, MarkerOnly: true);
-            return new(label, landing - Vector2.Normalize(delta) * 16, edge, "THEN SPREAD", due, .32f);
+            if (Launch(dir, boss) is not Vector2 launch) return new(label, edge, Due: due, MarkerOnly: true);
+            return new(label, launch, edge, "THEN SPREAD", due, .32f);
         }
 
         public Cue? Read(Frame f)
@@ -2492,28 +2575,39 @@ public sealed class DSR_Personal : SplatoonScript
         {
             internal int Number;
             internal uint Symbol;
-            private Lane candidate;
+            internal Lane Confirmed;
+            internal Lane Candidate { get; private set; }
             private Vector2 anchor;
             private long since;
 
+            internal void SetNumber(int n)
+            {
+                if (Number == n) return;
+                Number = n;
+                Candidate = Confirmed = Lane.Unknown;
+            }
+
             internal Lane Observe(Vector2? position, long now)
             {
-                if (position is not Vector2 p || Vector2.DistanceSquared(p, Centre) < 16)
-                    return candidate = Lane.Unknown;
-                Lane here = (Number, Oct(p)) switch
+                // Returning to stack ends the sample, not the declaration.
+                // A missing player, unlike a visible player at mid, releases the lane.
+                if (position is not Vector2 p)
+                    return Candidate = Confirmed = Lane.Unknown;
+                Lane here = Vector2.DistanceSquared(p, Centre) < 16 ? Lane.Unknown : (Number, Oct(p)) switch
                 {
                     (2, 7) or (1 or 3, 6) => Lane.West,
                     (2, 1) or (1 or 3, 2) => Lane.East,
                     (1 or 3, 4) => Lane.South,
                     _ => Lane.Unknown
                 };
-                if (candidate != here || Vector2.DistanceSquared(anchor, p) > .75f * .75f)
+                if (Candidate != here || Vector2.DistanceSquared(anchor, p) > .75f * .75f)
                 {
-                    candidate = here;
+                    Candidate = here;
                     anchor = p;
                     since = now;
                 }
-                return now - since >= 300 ? here : Lane.Unknown;
+                if (here != Lane.Unknown && now - since >= 300) Confirmed = here;
+                return Confirmed;
             }
         }
 
@@ -2528,6 +2622,7 @@ public sealed class DSR_Personal : SplatoonScript
         private int missingPoles;
         private readonly uint[] drakes = new uint[4];
         private Lane claim;
+        private uint occupied;
         private int wave, combo, eyes, wheels, soaked, aimed, fired;
         private uint firstWheel, tetherDrake;
         private long jumpDue, stackDue, wheelDue, towerDue, aimDue, lineDue, lastJump, lastEvent;
@@ -2567,15 +2662,19 @@ public sealed class DSR_Personal : SplatoonScript
             if (e.Kind == Kind.Icon && e.Id is >= 319 and <= 321 || e.Kind == Kind.Gain && e.Id is >= 3004 and <= 3006)
             {
                 int n = (int)e.Id - (e.Kind == Kind.Icon ? 318 : 3003);
-                if (e.Target == f.Me && number != n) claim = Lane.Unknown;
-                Player(e.Target, f).Number = n;
+                if (e.Target == f.Me && number != n)
+                {
+                    claim = Lane.Unknown;
+                    occupied = 0;
+                }
+                Player(e.Target, f).SetNumber(n);
             }
             else if (e.Kind == Kind.Gain && e.Id is >= 2755 and <= 2757)
             {
                 var player = Player(e.Target, f);
                 // Symbols normally arrive with 9/19/30 seconds left. Prefer the actual number.
                 if (player.Number == 0 && e.Remaining > 0)
-                    player.Number = e.Remaining < 15 ? 1 : e.Remaining < 25 ? 2 : 3;
+                    player.SetNumber(e.Remaining < 15 ? 1 : e.Remaining < 25 ? 2 : 3);
                 if (e.Target == f.Me)
                 {
                     // A late declaration can settle between the last frame and the symbol.
@@ -2589,6 +2688,7 @@ public sealed class DSR_Personal : SplatoonScript
             {
                 int set = wave >= 2 || aimed >= 1 ? 3 : 1;
                 if (combo == set) return;
+                if (symbol == 0 && wave == 0 && combo == 0 && number != 0) Prepare(f);
                 combo = set;
                 firstWheel = e.Id == 26386 ? 26389u : 26390u;
                 wheels = 0;
@@ -2729,20 +2829,24 @@ public sealed class DSR_Personal : SplatoonScript
             lastEvent = e.T;
         }
 
+        private static uint Bit(Lane lane) => lane == Lane.Unknown ? 0 : 1u << (int)lane;
+
         private void Prepare(Frame f)
         {
             // A lane is taken once, even if two peers overlap. One remaining
             // lane is a solution; two are still a choice for the player.
-            static uint Bit(Lane lane) => 1u << (int)lane;
+            occupied = 0;
+            foreach (var (id, peer) in peers)
+                if (peer.Number == number) occupied |= Bit(peer.Observe(f.At(id), f.T));
             uint free = Bit(Lane.West) | Bit(Lane.East);
             if (number != 2) free |= Bit(Lane.South);
-            foreach (var (id, peer) in peers)
-                if (peer.Number == number) free &= ~Bit(peer.Observe(f.At(id), f.T));
+            free &= ~occupied;
 
-            Lane here = mine.Observe(f.Here, f.T);
-            if (BitOperations.IsPow2(free)) claim = (Lane)BitOperations.TrailingZeroCount(free);
-            else if ((free & Bit(here)) != 0) claim = here;
-            else if ((free & Bit(claim)) == 0) claim = Lane.Unknown;
+            // Only a personal declaration survives loss of the evidence for an
+            // inferred lane. Never count a spot occupied by a same-number peer.
+            Lane declared = mine.Observe(f.Here, f.T);
+            if ((free & Bit(declared)) == 0) mine.Confirmed = Lane.Unknown;
+            claim = BitOperations.IsPow2(free) ? (Lane)BitOperations.TrailingZeroCount(free) : mine.Confirmed;
         }
 
         private Lane Assignment(Frame f)
@@ -2758,7 +2862,11 @@ public sealed class DSR_Personal : SplatoonScript
             // missed, an unassigned circle can still declare at its own spot.
             bool placing = wave == 0 && number == 1 ||
                 wave == 1 && (number == 2 && wheels == 2 || number == 3 && eyes == 1 && soaked == 0);
-            if (claim == Lane.Unknown && placing) claim = mine.Observe(f.Here, f.T);
+            if (claim == Lane.Unknown && placing)
+            {
+                Lane here = mine.Observe(f.Here, f.T);
+                if ((occupied & Bit(here)) == 0) claim = here;
+            }
             return claim;
         }
 
@@ -2768,7 +2876,7 @@ public sealed class DSR_Personal : SplatoonScript
             (2, Lane.West) => "2 · NW", (2, Lane.East) => "2 · NE",
             (3, Lane.West) => "3 · WEST", (3, Lane.South) => "3 · SOUTH", (3, Lane.East) => "3 · EAST",
             (1, _) => "1 CLAIM W / S / E", (2, _) => "2 CLAIM NW / NE", _ => "3 CLAIM W / S / E"
-        });
+        }, claim != mine.Confirmed && claim != mine.Candidate ? Spot(claim, number == 2) : null);
 
         private static Vector2? Spot(Lane lane, bool north = false) => lane switch
         {
@@ -2795,7 +2903,7 @@ public sealed class DSR_Personal : SplatoonScript
             return new Cue(text, Spot(lane, number == 2), next,
                 next == null ? "" : number == 2 ? "STACK NORTH" : firstWheel == 26389 ? "OUT" : "IN", due)
             {
-                ActionText = symbol is 2756 or 2757 ? "FACE WEST" : null
+                FaceWest = symbol is 2756 or 2757
             };
         }
 
@@ -3007,7 +3115,7 @@ public sealed class DSR_Personal : SplatoonScript
         enum Stage { Buffs, Eye, Tethers, Pass, Dives, Done }
         enum Swap { None, Give, Take, Box }
         const uint Red = 2775, Blue = 2776;
-        const int DiveGap = 5100;
+        const int DiveGap = 5100, DiveWindow = 1000;
         static readonly Vector2 Eye = new(90,100);
         Stage stage;
         bool friendship,devotion;
@@ -3016,9 +3124,11 @@ public sealed class DSR_Personal : SplatoonScript
 
         // A dive is a pair of simultaneous, separately targeted 26820 hits.
         int wave;
-        uint firstVictim;
-        Vector2? firstPoint,corner;
-        bool paired,firstDiver;
+        (uint Id,Vector2? Point) firstHit,pickup;
+        Vector2? corner;
+        Vector2 adjustment;
+        long adjustmentSince;
+        bool paired,firstDiver,adjusted;
         bool? firstPriority;
         Swap swap;
         string? diveLabel;
@@ -3098,7 +3208,8 @@ public sealed class DSR_Personal : SplatoonScript
         }
 
         static bool OwnBlue(Vector2 p,bool north) => p.X<Centre.X && (north ? p.Y<Centre.Y : p.Y>Centre.Y);
-        static Vector2 Box(Frame f) => Eye+new Vector2(-5,f.First ? -5 : 5);
+        static Vector2 Box(int rank) => Eye+new Vector2(rank<2 ? -5 : 5,rank is 0 or 3 ? -5 : 5);
+        static Vector2 Box(Frame f) => Box(f.First ? 0 : 1);
 
         void BeginDives(Frame f)
         {
@@ -3127,8 +3238,8 @@ public sealed class DSR_Personal : SplatoonScript
         void Dive(in Signal e,Frame f)
         {
             BeginDives(f);
-            diveLabel=null;
-            if(wave==0 || e.T>=diveDue-DiveGap/2)
+            // A delayed duplicate between pairs must not start the next dive early.
+            if(wave==0 || e.T>=diveDue-DiveWindow)
             {
                 wave+=diveDue==0 ? 1 : 1+Math.Max(0,(int)((e.T-diveDue+DiveGap/2)/DiveGap));
                 if(wave>=4)
@@ -3137,27 +3248,29 @@ public sealed class DSR_Personal : SplatoonScript
                     return;
                 }
                 diveDue=e.T+DiveGap;
-                firstVictim=0;
+                diveLabel=null;
+                firstHit=default;
                 paired=false;
             }
+            else if(e.T-(diveDue-DiveGap) is <0 or >DiveWindow) return;
             uint id=e.Target!=0 ? e.Target : e.Targets is { Length: 1 } hits ? hits[0] : 0;
-            if(id==0 || paired || id==firstVictim) return;
+            if(id==0 || paired || id==firstHit.Id) return;
+            diveLabel=null;
             Vector2? point=Impact(f,id);
             if(id==f.Me)
             {
                 swap=Swap.Give;
                 if(wave==1) firstDiver=true;
             }
-            if(firstVictim==0)
+            if(firstHit.Id==0)
             {
-                firstVictim=id;
-                firstPoint=point;
+                firstHit=(id,point);
                 return;
             }
             paired=true;
             // A single observed endpoint fixes the order, not the missing
             // destination. Two impacts at the same corner are still ambiguous.
-            int? first=firstPoint is { } a ? Rank(a) : null;
+            int? first=firstHit.Point is { } a ? Rank(a) : null;
             int? second=point is { } b ? Rank(b) : null;
             bool? firstIsNW=(first,second) switch
             {
@@ -3166,13 +3279,44 @@ public sealed class DSR_Personal : SplatoonScript
                 (3,null) or (null,0) => false,
                 _ => null
             };
-            if(wave==1 && firstDiver) firstPriority=firstVictim==f.Me ? firstIsNW : !firstIsNW;
+            if(wave==1 && firstDiver) firstPriority=firstHit.Id==f.Me ? firstIsNW : !firstIsNW;
             if(swap!=Swap.Give && ((wave==2 && f.Melee) || (wave==3 && firstDiver)))
             {
                 bool? priority=wave==2 ? f.First : firstPriority;
-                corner=priority==null || firstIsNW==null ? null : priority==firstIsNW ? firstPoint : point;
+                pickup=priority==null || firstIsNW==null ? default : priority==firstIsNW ? firstHit : (id,point);
+                // Overlap the holder for the exchange, then park clear of the stack.
+                corner=pickup.Point is { } hit ? Box(Rank(hit)) : null;
+                adjustmentSince=0;
+                adjusted=false;
                 swap=Swap.Take;
             }
+        }
+
+        Vector2? Pickup(Frame f)
+        {
+            if(pickup.Point is not { } impact || corner is not { } box) return null;
+            // A 3y disk around the assigned corner excludes both the 4y pile
+            // and every other corner. Never use a different red or re-rank.
+            if(!f.Has(pickup.Id,Red) || f.Has(pickup.Id,Blue) || !f.Players.TryGetValue(pickup.Id,out var p) ||
+                Vector2.DistanceSquared(p,box)>9 || Vector2.DistanceSquared(p,impact)>9)
+            {
+                adjustmentSince=0;
+                return impact;
+            }
+            if(adjusted) return adjustment;
+            if(Vector2.DistanceSquared(p,impact)<=.5f*.5f)
+            {
+                adjustmentSince=0;
+                return impact;
+            }
+            if(adjustmentSince==0 || Vector2.DistanceSquared(p,adjustment)>.25f*.25f)
+            {
+                adjustment=p;
+                adjustmentSince=f.T;
+            }
+            if(f.T-adjustmentSince<250) return impact;
+            adjusted=true;
+            return adjustment=p;
         }
 
         string DiveLabel(string action) => diveLabel ??= $"{action} · DIVE {wave+1}/4";
@@ -3222,7 +3366,7 @@ public sealed class DSR_Personal : SplatoonScript
                     bool? priority=wave==2 ? f.First : firstPriority;
                     string text=corner!=null || priority==null ? "TAKE RED" :
                         priority==true ? "TAKE RED / NW CCW" : "TAKE RED / NE CW";
-                    return new Cue(DiveLabel(text),corner,Due:diveDue,Arrival:.4f) { ActionText="TAKE RED" };
+                    return new Cue(DiveLabel(text),Pickup(f),corner,"ON RED",Due:diveDue,Arrival:.4f) { ActionText="TAKE RED" };
                 }
                 return swap==Swap.Box ? new(DiveLabel("BOX"),corner,Due:diveDue) : new(DiveLabel("STACK"),Eye,Due:diveDue);
             }
@@ -3389,7 +3533,7 @@ public sealed class DSR_Personal : SplatoonScript
             internal readonly float Radius = radius;
             internal int Count, Turn;
             internal long Last;
-            internal bool Mine;
+            internal bool Mine, Interrupted;
             internal Vector2? Origin, Next, Preview;
         }
 
@@ -3399,6 +3543,7 @@ public sealed class DSR_Personal : SplatoonScript
             StartBaits(f,e.T);
             ++trail.Count;
             trail.Last = e.T;
+            trail.Interrupted = false;
             trail.Next = trail.Preview = null;
             trail.Origin = e.Pos;
             if (e.Pos is not { } drop) return;
@@ -3487,6 +3632,7 @@ public sealed class DSR_Personal : SplatoonScript
         // The lane is lethal at the snapshot, not throughout the telegraph.
         // At normal walking speed the player may still be mid-leg when it hits.
         private const float WalkPerMs = .006f;
+        private const int ReactionMs = 300;
         private bool AvoidsDives(Vector2 from, Vector2 to, long start, long until = long.MaxValue)
         {
             foreach (var d in dives)
@@ -3581,6 +3727,7 @@ public sealed class DSR_Personal : SplatoonScript
         {
             if (trail.Next is not { } next || !DropClear(f,trail,f.Here,next,trail.Count))
             {
+                if (trail.Next != null) trail.Interrupted = true;
                 trail.Next = trail.Origin is { } origin ? Chord(f,trail,origin,trail.Count) : null;
                 trail.Preview = null;
             }
@@ -3588,16 +3735,25 @@ public sealed class DSR_Personal : SplatoonScript
             long timer = trail.Last + trail.Interval;
             string label = $"{trail.Name} {number}/{trail.Total}";
             if (trail.Next is not { } drop) {
+                trail.Interrupted = true;
                 foreach (var dive in dives)
                     if (dive.Due >= f.T && dive.Due <= timer) return new(label + " · DODGE DIVE",Due:dive.Due);
                 return new(label + " · DODGE POOLS",Due:timer);
             }
-            // Green or a dive can consume most of this interval. Keep the safe
-            // turn and drop clock, but never preview from an unreachable spot.
+            // A normal reaction can put the nominal drop just out of reach.
+            // Keep the clear chord as a bearing only, never as a preview origin.
+            // A green hold or dodge needs a reachable leg before guiding again.
             string move = trail.Turn > 0 ? "MOVE CW" : "MOVE CCW";
             float reach = Math.Max(0,timer - f.T) * WalkPerMs;
-            if (Vector2.DistanceSquared(f.Here,drop) > reach * reach)
+            float distanceSq = Vector2.DistanceSquared(f.Here,drop);
+            if (distanceSq > reach * reach)
+            {
+                float bearing = reach + ReactionMs * WalkPerMs;
+                if (!trail.Interrupted && reach > 0 && distanceSq <= bearing * bearing)
+                    return new Cue($"{move} • {label}",drop,Due:timer,Arrival:.35f) { PassThrough = true, ActionText = move };
                 return new Cue(label,Due:timer) { PassThrough = true, ActionText = move };
+            }
+            trail.Interrupted = false;
             if (number < trail.Total && (trail.Preview is not { } after || !DropClear(f,trail,drop,after,number)))
                 trail.Preview = Chord(f,trail,drop,number);
             return new Cue(label,drop,trail.Preview,$"DROP {number+1}",timer,.35f)
@@ -3611,8 +3767,11 @@ public sealed class DSR_Personal : SplatoonScript
             var pending = liquid.Mine && liquid.Count < liquid.Total ? liquid :
                 flare.Mine && flare.Count < flare.Total ? flare : null;
             if (green == f.Me && !greenLocked && due == 0)
+            {
+                if (pending != null) pending.Interrupted = true;
                 return new Cue("HOLD GREEN • WALL",Axis(warrior) is { } wall ? Centre - 19.3f * wall : null)
                     { ActionText = pending == null ? null : pending == liquid ? "PREP LIQUID" : "PREP FLARE" };
+            }
             if (pending != null) return Loop(f,pending);
             if (warrior is not { } war || Axis(war) is not { } n) return new(lightning ? "THUNDER • BEHIND WAR" : "FIND WAR • STACK",Due:due);
             Vector2 stack = war - 3.5f * n;
@@ -3781,6 +3940,10 @@ public sealed class DSR_Personal : SplatoonScript
             return Chains(f,n,doom,rank);
         }
 
+        private const float WaitArrival = .65f;
+        private static Vector2 WaitNorth(Vector2 north, int rank) =>
+            Centre + north * 3.5f + Right(north) * ((rank - 1.5f) * 2.8f);
+
         // Only the two X launch spots count, not the north waiting row or
         // someone passing through a spot on the way across the centre.
         private struct XClaim
@@ -3788,12 +3951,17 @@ public sealed class DSR_Personal : SplatoonScript
             private Vector2 anchor;
             private long since;
 
-            internal int Observe(Vector2? position, Vector2 north, long now)
+            internal int Observe(Vector2? position, Vector2 north, int rank, long now)
             {
                 if (position is { } p)
                 {
                     int side = Math.Sign(Vector2.Dot(p - Centre,north));
-                    if (side != 0 && Vector2.DistanceSquared(p,Centre + side * 2.7f * north) <= 1)
+                    // Include the renderer's hold slack. With no line snapshot,
+                    // only the nearer inner wait can overlap a north launch.
+                    const float wait = WaitArrival + .2f;
+                    if (rank < 0) rank = Vector2.Dot(p - Centre,Right(north)) < 0 ? 1 : 2;
+                    if (side != 0 && Vector2.DistanceSquared(p,Centre + side * 2.7f * north) <= 1 &&
+                        (side < 0 || Vector2.DistanceSquared(p,WaitNorth(north,rank)) > wait * wait))
                     {
                         if (since == 0 || Vector2.DistanceSquared(anchor,p) > .25f)
                         {
@@ -3820,7 +3988,7 @@ public sealed class DSR_Personal : SplatoonScript
                 if (!doom && icons.Count == 6 && !icons.ContainsValue(284) && f.T - lastShape > 500)
                     return new("UNMARKED • N OR S",Due:due);
                 if (rank < 0) return new(doom ? "ANCHOR YOUR CLEANSE" : "WAIT NORTH • CHECK SHAPE");
-                if (!doom) return new("WAIT NORTH • ADJUST",Centre + n * 3.5f + east * ((rank - 1.5f) * 2.8f));
+                if (!doom) return new("WAIT NORTH • ADJUST",WaitNorth(n,rank),Arrival:WaitArrival);
                 if (outer) return new("BAIT CIRCLE",Centre + side * 6.5f * east);
                 return new("ANCHOR",Centre + Vector2.Normalize(side * east - n) * 2.7f,Arrival:.25f);
             }
@@ -3835,14 +4003,22 @@ public sealed class DSR_Personal : SplatoonScript
                 int other = Rank(f,match,n);
                 if (shape == 284 && match != 0 && dooms.Count == 4 && !dooms.Contains(match))
                 {
-                    int us = myLaunch.Observe(f.Here,n,f.T);
-                    int them = theirLaunch.Observe(f.At(match),n,f.T);
-                    if (us != them)
-                    {
+                    if (rank >= 0 && other >= 0) landing ??= Centre + (rank < other ? 18.7f : -18.7f) * n;
+                    // Freeze even an unclaimed conga choice once a switch from
+                    // our actual position would arrive too late for Faith.
+                    if (launching && landing is { } current &&
+                        Vector2.Distance(f.Here,Centre - (current - Centre) * (2.7f / 18.7f)) > (due - f.T - ReactionMs) * WalkPerMs)
                         xSettled = true;
-                        landing = Centre + (us != 0 ? us : -them) * 18.7f * n;
+                    else
+                    {
+                        int us = myLaunch.Observe(f.Here,n,rank,f.T);
+                        int them = theirLaunch.Observe(f.At(match),n,other,f.T);
+                        if (us != them)
+                        {
+                            xSettled = true;
+                            landing = Centre + (us != 0 ? us : -them) * 18.7f * n;
+                        }
                     }
-                    else if (rank >= 0 && other >= 0) dir = rank < other ? n : -n;
                 }
                 if (shape is 282 or 283 && dooms.Contains(match) && other is 1 or 2)
                     dir = n + (other == 1 ? east : -east);
@@ -4548,8 +4724,8 @@ public sealed class DSR_Personal : SplatoonScript
         private Vector2? back;
         private int sword, minSet, hits, autos;
         private long start, swordAt, lastHit, lastAuto, autoDue;
-        private long? firstAkhHit, lastGiga;
-        private bool swordDone, castFacing, joinedInTower, lastAkhVisual;
+        private long? firstAkhHit, lastAkhVisual, lastGiga;
+        private bool swordDone, castFacing, joinedInTower;
 
         public void Event(in Signal e, Frame f)
         {
@@ -4586,8 +4762,8 @@ public sealed class DSR_Personal : SplatoonScript
                     {
                         ++minSet;
                         if (!f.JoinedLate || f.KingSet != 0 || minSet == 3) f.KingSet = minSet;
-                        firstAkhHit = null;
-                        joinedInTower = lastAkhVisual = false;
+                        firstAkhHit = lastAkhVisual = null;
+                        joinedInTower = false;
                     }
                     start = e.T;
                     hits = autos = 0;
@@ -4661,23 +4837,10 @@ public sealed class DSR_Personal : SplatoonScript
                     break;
                 case 28053 when edge == Edge.Akh:
                     // 6D95 replaces 6D94 for the last wave. The visual itself is not damage.
-                    lastAkhVisual = true;
+                    lastAkhVisual ??= e.T;
                     break;
-                case 28054 or 28055 when edge == Edge.Akh && autoDue == 0 && (hits == 0 || e.T - lastHit > 650):
-                    // Two party helpers and a tank helper share one impact. Never credit
-                    // an unseen opening hit or count another helper as the final wave.
-                    Wave(e.T, hits + 1);
-                    // The final visual plus a distinct wave also closes a known
-                    // set when an earlier damage packet was lost.
-                    if (lastAkhVisual || hits == 7 || f.KingSet != 0 && hits == 4 + f.KingSet)
-                    {
-                        autoDue = e.T + 6400;
-                        // Wave two follows the opener by 2.2s, then 1.1s per wave. A gap
-                        // from dropped packets must not shorten the *next* set.
-                        if (f.KingSet == 0 && hits is 5 or 6 && hits >= 4 + minSet && firstAkhHit is long first &&
-                            Math.Abs(e.T - first - hits * 1100) < 500)
-                            f.KingSet = minSet = hits - 4;
-                    }
+                case 28054 or 28055 when edge == Edge.Akh && autoDue == 0:
+                    AkhImpact(e.T, f);
                     break;
                 case 28058 or 28114 or 28115 when edge == Edge.Giga:
                     var n = e.Id == 28058 ? 1 : e.Id == 28114 ? 2 : 3;
@@ -4699,6 +4862,30 @@ public sealed class DSR_Personal : SplatoonScript
                     ++autos;
                     break;
             }
+        }
+
+        private void AkhImpact(long t, Frame f)
+        {
+            // Three helpers share each wave. Wave two is 2.2s after the opener,
+            // then 1.1s per wave. Reject impossible counts; never fill in a gap.
+            if (hits != 0 && t - lastHit <= 650) return;
+            if (firstAkhHit is long opener && t - opener < (hits + 1) * 1100 - 500) return;
+            Wave(t, hits + 1);
+
+            // 6D95 can precede the only surviving helper of the penultimate wave.
+            // Count that damage, but require a separate impact for visual recovery.
+            // After a seek the set may be longer than the earliest possible finish.
+            if (hits != 7 && (f.KingSet == 0 || hits != 4 + f.KingSet))
+            {
+                if (lastAkhVisual is not long visual || t - visual <= 650) return;
+                if (firstAkhHit is long first && t - first < (4 + minSet) * 1100 - 500) return;
+            }
+
+            autoDue = t + 6400;
+            // Only a complete sequence can establish the next set's count.
+            if (f.KingSet == 0 && hits is 5 or 6 && hits >= 4 + minSet && firstAkhHit is long startHit &&
+                Math.Abs(t - startHit - hits * 1100) < 500)
+                f.KingSet = minSet = hits - 4;
         }
 
         private void Wave(long t, int wave)
