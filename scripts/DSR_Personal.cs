@@ -37,8 +37,8 @@ public sealed class DSR_Personal : SplatoonScript
 {
     const uint Raid=968,Inn=179;
     public override HashSet<uint> ValidTerritories => [Raid,Inn];
-    public override Metadata Metadata => new(9,"Personal guides | DSR | UltiStrats + NAUR");
-    const string LogTag="[DSR personal v9]";
+    public override Metadata Metadata => new(10,"Personal guides | DSR | UltiStrats + NAUR");
+    const string LogTag="[DSR personal v10]";
     public enum Dps { M1,M2,R1,R2 }
     public enum LiveDps { Auto,M1,M2,R1,R2 }
     public sealed class Config
@@ -1463,12 +1463,12 @@ public sealed class DSR_Personal : SplatoonScript
         Part part;
         long expires, mercy, coneDue, lineDue, lightning, ringAt, blueDue, stackDue, soakDue, iceDue, firstDue, secondDue, push, swing;
         int thrusts, lane = -1, ring, north = -1, blueSide = -1, soak = -1;
-        int stackCall = -1, stackHint = -1;
-        (int Rank, bool Lineup) pendingCall = (-1, false);
-        long callSince, blueSince;
+        readonly StackSignal[] stackSignals = new StackSignal[8];
+        int stackCall = -1;
+        long blueSince;
         Vector2? impact, blueTurn;
-        Vector2 pendingFeet, pendingPeerA, pendingPeerB, pendingBlue;
-        bool lightningHit, blueClaimed;
+        Vector2 pendingBlue;
+        bool lightningHit, blueClaimed, regrouping;
         Vector2 opener = Centre;
         readonly HashSet<uint> blue = new();
         readonly Vector2?[] leapTowers = new Vector2?[8];
@@ -1494,7 +1494,7 @@ public sealed class DSR_Personal : SplatoonScript
         uint firstLayout, checkedLayout, signallingPlayer;
         Vector2 signalPosition;
         long lastDrop, runStart, signalSince;
-        bool markedRole, signalled;
+        bool markedRole, signalled, showedSide, restacked;
         bool? ride;
         string? firstLabel;
         MeteorPath? meteors;
@@ -1693,7 +1693,8 @@ public sealed class DSR_Personal : SplatoonScript
                     if (north >= 0)
                     {
                         bool marked = blue.Contains(f.Me);
-                        int side = marked ? BlueSide(f, true) : StackSide(f, true);
+                        // Rage releases the tower already shown, not a new rank from the pile.
+                        int side = marked ? BlueSide(f, true) : StackSide(f);
                         if (side >= 0) soak = (north + side) & 7;
                     }
                     Advance(Part.Soak, t, 5000);
@@ -1880,57 +1881,74 @@ public sealed class DSR_Personal : SplatoonScript
             return blueSide;
         }
 
-        (int Rank, bool Lineup) SignalRank(Frame f, out Vector2 peerA, out Vector2 peerB)
+        // Read each player's deliberate offset from the king's axis, not
+        // their order inside the final stack. Returning to mid isn't a new call.
+        struct StackSignal
         {
-            peerA = peerB = default;
-            if (Inside(f.Here, 17) || Oct(f.Here) != north) return (-1, false);
-            var rightAxis = Clock(north + 2, 1) - Centre;
-            float x = Vector2.Dot(f.Here - Centre, rightAxis);
-            if (MathF.Abs(x) > 4) return (-1, false);
-            int left = 0, right = 0;
+            Vector2 anchor;
+            long since;
+            internal float? Offset;
+
+            internal void Observe(Vector2? pos, Vector2 forward, Vector2 right, long now)
+            {
+                if (pos is not { } p || Vector2.Dot(p - Centre, forward) < 16 ||
+                    MathF.Abs(Vector2.Dot(p - Centre, right)) > 6.5f)
+                {
+                    anchor = default;
+                    return;
+                }
+                if (Vector2.DistanceSquared(p, anchor) > .25f)
+                {
+                    anchor = p;
+                    since = now;
+                    return;
+                }
+                if (now - since < 250) return;
+                float x = Vector2.Dot(p - Centre, right);
+                if (MathF.Abs(x) >= 1.5f) Offset = x;
+                else if (MathF.Abs(x) <= .75f) Offset ??= 0;
+            }
+        }
+
+        void ReadStackSignals(Frame f, Vector2 stack)
+        {
+            if (regrouping) return;
+            // Give the party time to close up. In particular, never reinterpret
+            // the final few steps or the positions in the damage packet.
+            if (stackDue != 0 && f.T >= stackDue - 2000 ||
+                stackCall is 0 or 2 && Vector2.DistanceSquared(f.Here, stack) <= 1)
+            {
+                regrouping = true;
+                return;
+            }
+            if (stackCall == 1 || stackDue != 0 && f.T >= stackDue - 2500) return;
+
+            var forward = Clock(north, 1) - Centre;
+            var right = new Vector2(-forward.Y, forward.X);
+            ref var mine = ref stackSignals[f.Index];
+            mine.Observe(f.Here, forward, right, f.T);
+            float leftmost = float.PositiveInfinity, rightmost = float.NegativeInfinity;
             for (int i = 2; i < 8; i++)
             {
                 uint id = f.Seats[i];
-                if (id == f.Me || blue.Contains(id) || f.Seat(id) != i || f.At(id) is not { } pos ||
-                    Inside(pos, 17) || Oct(pos) != north) continue;
-                float dx = Vector2.Dot(pos - f.Here, rightAxis);
-                if (MathF.Abs(dx) <= .25f) continue;
-                // Keep seat order, not spatial order: either peer can be passing.
-                if (left + right == 0) peerA = pos;
-                else peerB = pos;
-                if (dx < 0) ++left;
-                else ++right;
+                if (i == f.Index || blue.Contains(id) || f.Seat(id) != i) continue;
+                ref var peer = ref stackSignals[i];
+                peer.Observe(f.At(id), forward, right, f.T);
+                if (peer.Offset is not float x) continue;
+                leftmost = Math.Min(leftmost, x);
+                rightmost = Math.Max(rightmost, x);
             }
-            if (left + right == 2) return (left, true);
-            return (MathF.Abs(x) > 1 ? 1 + Math.Sign(x) : -1, false);
+            if (mine.Offset is not float own) return;
+            // Two separated calls bracketing us leave the middle. A side
+            // needs our own lean; two people bunched to our left cannot send us right.
+            if (own - leftmost >= 1.1f && rightmost - own >= 1.1f) stackCall = 1;
+            else if (own != 0) stackCall = 1 + Math.Sign(own);
         }
 
-        int StackSide(Frame f, bool hit)
+        int StackSide(Frame f)
         {
             if (blue.Count != 3) return -1;
-            if (stackCall < 0)
-            {
-                var signal = SignalRank(f, out var peerA, out var peerB);
-                if (pendingCall != signal || Vector2.DistanceSquared(pendingFeet, f.Here) > .25f ||
-                    signal.Lineup && (Vector2.DistanceSquared(pendingPeerA, peerA) > .25f ||
-                                      Vector2.DistanceSquared(pendingPeerB, peerB) > .25f))
-                {
-                    pendingCall = signal;
-                    pendingFeet = f.Here;
-                    pendingPeerA = peerA;
-                    pendingPeerB = peerB;
-                    callSince = f.T;
-                }
-                // An early lean can preview a tower but cannot outrank the
-                // eventual three-person order. Freeze on the stack snapshot.
-                if (hit) stackCall = signal.Rank >= 0 ? signal.Rank : stackHint;
-                else if (signal.Rank >= 0 && f.T - callSince >= 250)
-                {
-                    if (signal.Lineup) stackCall = signal.Rank;
-                    else stackHint = signal.Rank;
-                }
-            }
-            int rank = stackCall >= 0 ? stackCall : stackHint >= 0 ? stackHint : Preference(f);
+            int rank = stackCall >= 0 ? stackCall : Preference(f);
             return rank < 0 ? -1 : (rank + 7) & 7;
         }
 
@@ -1953,14 +1971,20 @@ public sealed class DSR_Personal : SplatoonScript
                         ? new Cue("WAIT FOR MARK",ConeExit(f)) { Reached = true } : null;
                 }
                 if (north < 0) return new("STACK · FIND KING", Due: stackDue);
-                int side = StackSide(f, false);
                 var stack = Clock(north, Edge);
+                ReadStackSignals(f, stack);
+                int side = StackSide(f);
                 if (side < 0) return new("STACK · SIGNAL L / MID / R", stack, Due: stackDue, Arrival: 2);
-                var axis = Clock(north + 2, 1) - Centre;
-                var signal = stack + axis * (side == 7 ? -1.6f : side == 1 ? 1.6f : 0);
-                string call = side == 7 ? "LEFT" : side == 1 ? "RIGHT" : "MID";
-                return new((stackCall < 0 ? "STACK · OFFER " : "STACK · ") + call, signal,
-                    Tower((north + side) & 7), "THEN " + call, stackDue, .85f);
+                // Show the side about 2.5y off center, on the same safe arc.
+                // The tower stays pink until Rage hits, including during regroup.
+                var signal = regrouping || side == 0 ? stack : Wall(north, side == 7 ? -7.5f : 7.5f);
+                var (label, next) = side switch
+                {
+                    7 => (regrouping ? "STACK · THEN LEFT" : stackCall < 0 ? "STACK · OFFER LEFT" : "STACK · LEFT", "THEN LEFT"),
+                    1 => (regrouping ? "STACK · THEN RIGHT" : stackCall < 0 ? "STACK · OFFER RIGHT" : "STACK · RIGHT", "THEN RIGHT"),
+                    _ => (regrouping ? "STACK · THEN MID" : stackCall < 0 ? "STACK · OFFER MID" : "STACK · MID", "THEN MID")
+                };
+                return new(label, signal, Tower((north + side) & 7), next, stackDue, regrouping ? 1.1f : .75f);
             }
             if (north < 0) return new("BLUE · FIND KING", Due: blueDue);
             int laneSide = BlueSide(f, false);
@@ -2130,31 +2154,57 @@ public sealed class DSR_Personal : SplatoonScript
                 oppositeStart = CertainTower(firstLayout, quadrant ^ 2, true);
         }
 
-        void ReadSignal(Frame f)
+        void ReadSignal(Frame f, bool eastWest)
         {
-            // At N/S an unmarked partner yields to a prey player's explicit pre-position.
-            // Only a lean towards a real side tower, before stacking for ice, is a call.
-            if (signalled || markedRole || picked is < 0 or >= 12 || (quadrant & 1) != 0) return;
-            var rightAxis = Clock((quadrant * 2 + 2) & 7, 1) - Centre;
-            foreach (uint id in prey)
+            if (signalled || picked is < 0 or >= 12 || (eastWest ? prey.Count != 2 : markedRole)) return;
+            var rightAxis = Clock(quadrant * 2 + 2, 1) - Centre;
+            bool Lean(uint id, Vector2 pos)
             {
-                if (f.At(id) is not { } pos || Oct(pos) != quadrant * 2 || Inside(pos, 9)) continue;
                 float x = Vector2.Dot(pos - Centre, rightAxis);
-                if (MathF.Abs(x) < 2) continue;
+                if (MathF.Abs(x) < 2) return false;
                 int called = 3 * quadrant + (x > 0 ? 1 : 2);
-                if (first[called] == null) continue;
+                if (first[called] == null) return false;
                 if (signallingPlayer != id || Vector2.DistanceSquared(pos, signalPosition) > .25f)
                 {
                     signallingPlayer = id;
                     signalPosition = pos;
                     signalSince = f.T;
                 }
-                if (f.T - signalSince < 300) return;
-                signalled = true;
-                if (picked == called)
-                    for (int i = 3 * quadrant; i < 3 * quadrant + 3; ++i)
-                        if (i != called && first[i] != null) { picked = i; break; }
-                return;
+                if (f.T - signalSince >= 300)
+                {
+                    signalled = true;
+                    if (picked == called)
+                    {
+                        showedSide = false;
+                        for (int i = 3 * quadrant; i < 3 * quadrant + 3; ++i)
+                            if (i != called && first[i] != null) { picked = i; break; }
+                    }
+                }
+                return true;
+            }
+
+            if (eastWest)
+            {
+                // Support adjustments can put a tank here. Even a centered second
+                // support makes the pairing ambiguous; don't pick the louder lean.
+                uint partner = 0;
+                Vector2 feet = default;
+                for (int i = 0; i < 4; ++i)
+                {
+                    uint id = f.Seats[i];
+                    if (f.Seat(id) != i || prey.Contains(id) || !f.Players.TryGetValue(id, out var pos) ||
+                        Oct(pos) != quadrant * 2 || Inside(pos, 9)) continue;
+                    if (partner != 0) { signallingPlayer = 0; return; }
+                    partner = id;
+                    feet = pos;
+                }
+                if (partner != 0 && Lean(partner, feet)) return;
+            }
+            else
+            {
+                // Only Prey leads a north/south pair.
+                foreach (uint id in prey)
+                    if (f.At(id) is { } pos && Oct(pos) == quadrant * 2 && !Inside(pos, 9) && Lean(id, pos)) return;
             }
             signallingPlayer = 0;
         }
@@ -2166,13 +2216,39 @@ public sealed class DSR_Personal : SplatoonScript
             if (quadrant < 0 && part == Part.Ice)
                 return new Cue("CHECK PREY · PAIR UP") { ActionText = meteor ? "METEORS" : null };
             PickTower();
-            if (part == Part.Ice) ReadSignal(f);
+            Vector2 spot = default;
+            string text = meteor ? "PREY · ICE PAIR" : "ICE · PAIR";
+            float arrival = .65f;
+            if (part == Part.Ice)
+            {
+                spot = Clock(2 * quadrant, 11.25f);
+                bool pair = !meteor && (quadrant & 1) != 0 && picked is >= 0 and < 12 &&
+                    BitOperations.PopCount((firstLayout >> (3 * quadrant)) & 7) == 2;
+                if (pair)
+                {
+                    // Fire can release the pair 4.42s before tower one. Leave a
+                    // full second to show a trade, then 2.5s to stack for real.
+                    long snapshot = firstDue - 4420;
+                    if (iceDue != 0) snapshot = Math.Min(snapshot, iceDue);
+                    if (showedSide && Vector2.DistanceSquared(f.Here, spot) <= 1) restacked = true;
+                    if (!restacked && snapshot - f.T > 3500) ReadSignal(f, true);
+                    if (!restacked && snapshot - f.T > 2500 && picked % 3 != 0)
+                    {
+                        bool cw = picked % 3 == 1;
+                        spot = Centre + Rotate(spot - Centre, (cw ? 11.25f : -11.25f) * Degree);
+                        text = cw ? "ICE · PAIR · CW" : "ICE · PAIR · CCW";
+                        if (Vector2.DistanceSquared(f.Here, spot) <= 1) showedSide = true;
+                    }
+                    else arrival = 1;
+                }
+                else if ((quadrant & 1) == 0) ReadSignal(f, false);
+            }
             var tower = picked >= 0 ? first[picked] : null;
             if (meteor && meteors == null && tower is { } start)
                 meteors = PlanMeteors(f,start,false);
             if (part == Part.Ice)
-                return new Cue(meteor ? "PREY · ICE PAIR" : "ICE · PAIR", Clock(2 * quadrant, 11.25f),
-                    meteors?.First ?? tower, picked < 0 ? "" : meteor ? "DROP 1/7" : TowerNames[picked], iceDue)
+                return new Cue(text, spot, meteors?.First ?? tower,
+                    picked < 0 ? "" : meteor ? "DROP 1/7" : TowerNames[picked], iceDue, arrival)
                 {
                     ActionText = !meteor ? null : quadrant == 0 ? "METEORS · NORTH" : "METEORS · SOUTH"
                 };
