@@ -37,8 +37,8 @@ public sealed class DSR_Personal : SplatoonScript
 {
     const uint Raid=968,Inn=179;
     public override HashSet<uint> ValidTerritories => [Raid,Inn];
-    public override Metadata Metadata => new(7,"Personal guides | DSR | UltiStrats + NAUR");
-    const string LogTag="[DSR personal v7]";
+    public override Metadata Metadata => new(8,"Personal guides | DSR | UltiStrats + NAUR");
+    const string LogTag="[DSR personal v8]";
     public enum Dps { M1,M2,R1,R2 }
     public enum LiveDps { Auto,M1,M2,R1,R2 }
     public sealed class Config
@@ -111,6 +111,7 @@ public sealed class DSR_Personal : SplatoonScript
         // This deadline is when to act, not when the next ground effect hits.
         internal string? ActionText { get; init; }
         internal long ActionDue { get; init; }
+        internal bool SharedTimer => ActionText!=null && ActionDue>0 && ActionDue==Due;
     }
     internal readonly record struct Actor(uint Id,uint Base,Vector2 Pos,float Rotation=0,bool Dead=false,
         bool Targetable=true,uint Target=0,float Radius=0);
@@ -775,8 +776,7 @@ public sealed class DSR_Personal : SplatoonScript
                 yards=(int)MathF.Ceiling(distance);
             }
         }
-        bool timedAbove=cue.ActionText!=null && cue.ActionDue==cue.Due;
-        int ticks=frame.C.Countdowns && !timedAbove && cue.Due>frame.T?(int)((cue.Due-frame.T+99)/100):0;
+        int ticks=frame.C.Countdowns && !cue.SharedTimer && cue.Due>frame.T?(int)((cue.Due-frame.T+99)/100):0;
         bool showHold=hold && !cue.PassThrough;
         if (lastLabel!=(cue.Text,yards,ticks,showHold)) {
             lastLabel=(cue.Text,yards,ticks,showHold);
@@ -828,7 +828,7 @@ public sealed class DSR_Personal : SplatoonScript
             gaze!.TryFace(f,me);
         string? reminder=mechanic switch {
             Vault vault=>vault.Interrupt(f) ?? vault.Knockback(f),
-            Thordan thordan=>thordan.Knockback(f),
+            Thordan thordan=>thordan.Departure(f) ?? thordan.Knockback(f),
             _=>null
         };
         if (reminder==null && f.C.Mitigation && !f.Practice) reminder=mitigation.Read(f);
@@ -846,7 +846,8 @@ public sealed class DSR_Personal : SplatoonScript
                 PluginLog.Information($"{LogTag} {f.T} {f.Slot} {f.Phase} {reminder}");
         }
         lastBanner=(action,reminder,ticks,urgent);
-        if (ticks>0) action+=$" · {ticks/10}.{ticks%10}s";
+        if (ticks>0) action+=face==null && move is { SharedTimer:true }
+            ? $" IN {ticks/10}.{ticks%10}s" : $" · {ticks/10}.{ticks%10}s";
         else if (face==null && timed) action+=ticks<0?" SOON":" NOW";
         // A second physical ranged can have a Sacred Sever mit due during the gaze.
         banner=action==null?reminder:reminder==null?action:$"{action}  |  {reminder}";
@@ -1700,7 +1701,11 @@ public sealed class DSR_Personal : SplatoonScript
                     }
                     FinishSever(t);
                     break;
-                case 25575: case 28591: case 28592: Advance(Part.First, t, 5800); break;
+                case 25575: case 28591: case 28592:
+                    // The ice pair hits ~180ms after the fire. Neither releases Prey.
+                    if (firstDue == 0) firstDue = t + (e.Id == 25575 ? 4250 : 4420);
+                    Advance(Part.First, t, 5800);
+                    break;
                 case 29564: StartRun(f,t,SoakToPush); break;
                 case 25577:
                     if (part < Part.Run) StartRun(f,t,SoakToPush - CometInterval);
@@ -2087,18 +2092,21 @@ public sealed class DSR_Personal : SplatoonScript
         Cue? Ice(Frame f)
         {
             ResolveRole(f);
-            if (quadrant < 0) return part == Part.Ice ? new("CHECK PREY · PAIR UP") : new("TAKE TOWER");
+            bool meteor = prey.Contains(f.Me);
+            if (quadrant < 0 && part == Part.Ice)
+                return new Cue("CHECK PREY · PAIR UP") { ActionText = meteor ? "METEORS" : null };
             PickTower();
             if (part == Part.Ice) ReadSignal(f);
             var tower = picked >= 0 ? first[picked] : null;
-            bool meteor = prey.Contains(f.Me);
             if (meteor && meteors == null && tower is { } start)
                 meteors = PlanMeteors(f,start,false);
             if (part == Part.Ice)
-                return new(meteor ? "PREY · ICE PAIR" : "ICE · PAIR", Clock(2 * quadrant, 11.25f),
-                    meteors?.First ?? tower, picked < 0 ? "" : meteor ? "DROP 1/7" : TowerNames[picked], iceDue);
-            if (meteor)
-                return meteors?.Soak(f.Here,firstDue) ?? new("PREY · THEN CW",tower,Due:firstDue);
+                return new Cue(meteor ? "PREY · ICE PAIR" : "ICE · PAIR", Clock(2 * quadrant, 11.25f),
+                    meteors?.First ?? tower, picked < 0 ? "" : meteor ? "DROP 1/7" : TowerNames[picked], iceDue)
+                {
+                    ActionText = !meteor ? null : quadrant == 0 ? "METEORS · NORTH" : "METEORS · SOUTH"
+                };
+            if (meteor) return MeteorPath.Soak(f,firstDue,meteors,tower);
             if (picked < 0) return new("TAKE TOWER", Due:firstDue);
             // The first ring stays active until the soak. The pink setup point
             // belongs to the ice quadrant, not necessarily the inner tower.
@@ -2160,12 +2168,23 @@ public sealed class DSR_Personal : SplatoonScript
 
             internal Vector2 First => points[0];
 
-            internal Cue Soak(Vector2 here, long due)
+            internal static Cue Soak(Frame f, long due, MeteorPath? path, Vector2? tower)
             {
-                if (lastIndex < 0) { lastIndex = 0; caption = "1/7 · THEN " + pace; }
-                if (approach is { } via && (Vector2.Dot(here - via,via - Centre) >= -4 ||
-                    Vector2.DistanceSquared(here,First) <= 9)) approach = null;
-                return new Cue(caption, First, points[1], Numbers[1], due, .4f) { Via = approach };
+                // The departure clock is personal even if the other start is missing.
+                // Never turn an expired estimate into an instruction to leave early.
+                if (path != null)
+                {
+                    if (path.lastIndex < 0) { path.lastIndex = 0; path.caption = "1/7 · THEN " + path.pace; }
+                    if (path.approach is { } via && (Vector2.Dot(f.Here - via,via - Centre) >= -4 ||
+                        Vector2.DistanceSquared(f.Here,path.First) <= 9)) path.approach = null;
+                }
+                bool timed = f.C.Countdowns && due > f.T;
+                return new Cue(path?.caption ?? "1/7 · THEN CW", path?.First ?? tower, path?.points[1], Numbers[1], due, .4f)
+                {
+                    Via = path?.approach,
+                    ActionText = timed ? "RUN CW" : due > 0 && due <= f.T ? "WAIT FOR SOAK" : "RUN CW AFTER SOAK",
+                    ActionDue = timed ? due : 0
+                };
             }
 
             static bool Passed(Vector2 here, Vector2 point)
@@ -2257,6 +2276,11 @@ public sealed class DSR_Personal : SplatoonScript
                 meteors = PlanMeteors(f,start,false);
         }
 
+        // Recovered runs start at least one beat in; only the actual first soak
+        // gets a GO call. The immunity deadline continues under this banner.
+        internal string? Departure(Frame f) =>
+            part == Part.Run && f.T - runStart is >= 0 and < 1100 && prey.Contains(f.Me) ? "GO CLOCKWISE NOW" : null;
+
         internal string? Knockback(Frame f)
         {
             if (part != Part.Run || ride != false) return null;
@@ -2319,17 +2343,46 @@ public sealed class DSR_Personal : SplatoonScript
     {
         private enum Lane { Unknown, West, South, East }
         private static readonly int[] FlexOrder = { 1, 3, 2 };
-        private readonly Dictionary<uint, int> numbers = new();
-        private readonly Dictionary<uint, uint> symbols = new();
+        private sealed class Declaration
+        {
+            internal int Number;
+            internal uint Symbol;
+            private Lane candidate;
+            private Vector2 anchor;
+            private long since;
+
+            internal Lane Observe(Vector2? position, long now)
+            {
+                if (position is not Vector2 p || Vector2.DistanceSquared(p, Centre) < 16)
+                    return candidate = Lane.Unknown;
+                Lane here = (Number, Oct(p)) switch
+                {
+                    (2, 7) or (1 or 3, 6) => Lane.West,
+                    (2, 1) or (1 or 3, 2) => Lane.East,
+                    (1 or 3, 4) => Lane.South,
+                    _ => Lane.Unknown
+                };
+                if (candidate != here || Vector2.DistanceSquared(anchor, p) > .75f * .75f)
+                {
+                    candidate = here;
+                    anchor = p;
+                    since = now;
+                }
+                return now - since >= 300 ? here : Lane.Unknown;
+            }
+        }
+
+        private readonly Declaration mine = new();
+        private readonly Dictionary<uint, Declaration> peers = new(7);
+        private int number => mine.Number;
+        private uint symbol => mine.Symbol;
         private readonly Vector2?[] towers = new Vector2?[4];
         private readonly Vector2?[] corners = new Vector2?[4]; // NE, SE, SW, NW
         private readonly int[] poles = new int[4];
         private readonly uint[] drakes = new uint[4];
-        private Lane claim, candidate;
-        private Vector2 candidateAt;
-        private long candidateSince;
-        private int number, wave, combo, eyes, wheels, soaked, aimed, fired;
-        private uint symbol, firstWheel, tetherDrake;
+        private Lane claim;
+        private int wave, combo, eyes, wheels, soaked, aimed, fired;
+        private uint firstWheel, tetherDrake;
         private long jumpDue, stackDue, wheelDue, towerDue, aimDue, lineDue, lastJump, lastEvent;
         private bool towerCasting, enumerating, resolved, collapsed, finished, preparing;
         private Vector2? lance;
@@ -2354,30 +2407,35 @@ public sealed class DSR_Personal : SplatoonScript
             }
         }
 
+        private Declaration Player(uint id, Frame f)
+        {
+            if (id == f.Me) return mine;
+            if (!peers.TryGetValue(id, out var peer)) peers.Add(id, peer = new());
+            return peer;
+        }
+
         public void Event(in Signal e, Frame f)
         {
             if (e.Kind == Kind.Icon && e.Id is >= 319 and <= 321 || e.Kind == Kind.Gain && e.Id is >= 3004 and <= 3006)
             {
                 int n = (int)e.Id - (e.Kind == Kind.Icon ? 318 : 3003);
-                numbers[e.Target] = n;
-                if (e.Target == f.Me && number != n)
-                {
-                    number = n;
-                    claim = candidate = Lane.Unknown;
-                }
+                if (e.Target == f.Me && number != n) claim = Lane.Unknown;
+                Player(e.Target, f).Number = n;
             }
             else if (e.Kind == Kind.Gain && e.Id is >= 2755 and <= 2757)
             {
-                symbols[e.Target] = e.Id;
+                var player = Player(e.Target, f);
                 // Symbols normally arrive with 9/19/30 seconds left. Prefer the actual number.
-                if (e.Remaining > 0) numbers.TryAdd(e.Target, e.Remaining < 15 ? 1 : e.Remaining < 25 ? 2 : 3);
+                if (player.Number == 0 && e.Remaining > 0)
+                    player.Number = e.Remaining < 15 ? 1 : e.Remaining < 25 ? 2 : 3;
                 if (e.Target == f.Me)
                 {
-                    if (number == 0) number = numbers.GetValueOrDefault(f.Me);
+                    // A late declaration can settle between the last frame and the symbol.
+                    if (symbol == 0 && wave == 0 && combo == 0 && number != 0) Prepare(f);
                     if (e.Remaining > 0 && (jumpDue == 0 || symbol != e.Id))
                         jumpDue = e.T + (long)(e.Remaining * 1000);
-                    symbol = e.Id;
                 }
+                player.Symbol = e.Id;
             }
             else if (e.Kind == Kind.Cast && e.Id is 26386 or 26387)
             {
@@ -2503,40 +2561,37 @@ public sealed class DSR_Personal : SplatoonScript
             lastEvent = e.T;
         }
 
+        private void Prepare(Frame f)
+        {
+            // A lane is taken once, even if two peers overlap. One remaining
+            // lane is a solution; two are still a choice for the player.
+            static uint Bit(Lane lane) => 1u << (int)lane;
+            uint free = Bit(Lane.West) | Bit(Lane.East);
+            if (number != 2) free |= Bit(Lane.South);
+            foreach (var (id, peer) in peers)
+                if (peer.Number == number) free &= ~Bit(peer.Observe(f.At(id), f.T));
+
+            Lane here = mine.Observe(f.Here, f.T);
+            if (BitOperations.IsPow2(free)) claim = (Lane)BitOperations.TrailingZeroCount(free);
+            else if ((free & Bit(here)) != 0) claim = here;
+            else if ((free & Bit(claim)) == 0) claim = Lane.Unknown;
+        }
+
         private Lane Assignment(Frame f)
         {
             if (symbol == 2756) return Lane.East;
             if (symbol == 2757) return Lane.West;
-            if (symbol == 2755 && number != 2)
-            {
-                foreach (var (id, mark) in symbols)
-                    if (mark != 2755 && numbers.GetValueOrDefault(id) == number) return Lane.South;
-            }
+            if (symbol != 2755) return Lane.Unknown;
+            if (number != 2)
+                foreach (var peer in peers.Values)
+                    if (peer.Number == number && peer.Symbol is 2756 or 2757) return Lane.South;
 
-            // Only settled feet declare a lane. Allow a correction during setup, then
-            // keep it through both stacks. An undecided circle can still claim in place.
-            bool setup = wave == 0 && symbol == 0 && combo == 0;
-            bool placing = wave == 0 && (number == 1 || combo == 0) ||
+            // Never sample the group during a stack or a tower. If setup was
+            // missed, an unassigned circle can still declare at its own spot.
+            bool placing = wave == 0 && number == 1 ||
                 wave == 1 && (number == 2 && wheels == 2 || number == 3 && eyes == 1 && soaked == 0);
-            if (setup || claim == Lane.Unknown && placing)
-            {
-                Lane here = Vector2.DistanceSquared(f.Here, Centre) < 16 ? Lane.Unknown : (number, Oct(f.Here)) switch
-                {
-                    (2, 7) or (1 or 3, 6) => Lane.West,
-                    (2, 1) or (1 or 3, 2) => Lane.East,
-                    (1 or 3, 4) => Lane.South,
-                    _ => Lane.Unknown
-                };
-                if (candidate != here || Vector2.DistanceSquared(candidateAt, f.Here) > .75f * .75f)
-                {
-                    candidate = here;
-                    candidateAt = f.Here;
-                    candidateSince = f.T;
-                }
-                else if (here != Lane.Unknown && f.T - candidateSince >= 300) claim = here;
-            }
-            else candidate = Lane.Unknown;
-            return symbol == 2755 ? claim : Lane.Unknown;
+            if (claim == Lane.Unknown && placing) claim = mine.Observe(f.Here, f.T);
+            return claim;
         }
 
         private Cue Claim() => new((number, claim) switch
@@ -2620,7 +2675,14 @@ public sealed class DSR_Personal : SplatoonScript
 
         private Cue Stack(Lane lane, int set)
         {
-            var text = number switch { 1 => "1 STACK NORTH", 2 => "2 STACK NORTH", _ => "3 STACK NORTH" };
+            var text = number switch
+            {
+                1 => "1 STACK NORTH", 2 => "2 STACK NORTH",
+                _ when lane == Lane.East => "3 STACK NORTH · EAST NEXT",
+                _ when lane == Lane.West => "3 STACK NORTH · WEST NEXT",
+                _ when lane == Lane.South => "3 STACK NORTH · SOUTH NEXT",
+                _ => "3 STACK NORTH"
+            };
             var next = NextWheel(lane, set);
             return new(text, Clock(0, 9), next, next == null ? "" : WheelText(firstWheel == 26389, Taking(lane, set) ? set : 0),
                 combo == set ? stackDue : 0);
@@ -2730,8 +2792,12 @@ public sealed class DSR_Personal : SplatoonScript
             if (preparing) return Setup(f.Slot);
             if (enumerating) return Enumeration(f);
             if (number == 0 || wave == 3 && aimed == 3 && fired == 3) return null;
+            if (wave == 0 && symbol == 0 && combo == 0)
+            {
+                Prepare(f);
+                return Claim();
+            }
             var lane = Assignment(f);
-            if (wave == 0 && symbol == 0 && combo == 0) return Claim();
             if (wave == 0 && number == 1) return Drop(lane);
             if (wave <= 1)
             {
